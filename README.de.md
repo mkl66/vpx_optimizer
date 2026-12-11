@@ -108,3 +108,9 @@ cargo build --release
 libopus wird mitgebaut und braucht cmake; `.cargo/config.toml` zeigt auf das cmake der Visual Studio Build Tools.
 
 Vergleich zweier Tische Stream für Stream: `cargo run --release --example compare -- a.vpx b.vpx`
+
+## Grafische Oberfläche
+
+`vpx_optimizer_gui` (Bauen mit `cargo build --release --features gui`, oder aus dem Release) wählt Tische (Knopf oder
+Drag & Drop), Optionen und Sprache, startet `vpx_optimizer` für jeden Tisch und zeigt dessen Ausgabe. Es sucht
+`vpx_optimizer` neben sich, dann im PATH.

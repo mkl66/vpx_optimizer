@@ -1,10 +1,26 @@
 [package]
 name = "vpx_optimizer"
-version = "0.6.1"
+version = "0.7.0"
 edition = "2024"
 license = "GPL-3.0-only"
 
+[features]
+default = []
+# Graphical front end (vpx_optimizer_gui)
+gui = ["dep:eframe", "dep:rfd"]
+
+[[bin]]
+name = "vpx_optimizer"
+path = "src/main.rs"
+
+[[bin]]
+name = "vpx_optimizer_gui"
+path = "src/bin/vpx_optimizer_gui.rs"
+required-features = ["gui"]
+
 [dependencies]
+eframe = { version = "0.38.0", optional = true }
+rfd = { version = "0.18.0", optional = true }
 anstream = "1"
 anstyle = "1.0.14"
 anyhow = "1.0.105"

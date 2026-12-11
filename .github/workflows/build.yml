@@ -19,9 +19,11 @@ jobs:
           - os: windows-latest
             asset: vpx_optimizer-windows-x64
             exe: vpx_optimizer.exe
+            gui: vpx_optimizer_gui.exe
           - os: ubuntu-latest
             asset: vpx_optimizer-linux-x64
             exe: vpx_optimizer
+            gui: vpx_optimizer_gui
     runs-on: ${{ matrix.os }}
     env:
       # .cargo/config.toml points CMAKE to a local Visual Studio path; the runners have cmake in PATH
@@ -31,12 +33,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build
-        run: cargo build --release --locked
+        run: cargo build --release --locked --features gui
       - name: Package
         shell: bash
         run: |
           mkdir dist
-          cp "target/release/${{ matrix.exe }}" dist/
+          cp "target/release/${{ matrix.exe }}" "target/release/${{ matrix.gui }}" dist/
           cp README.md README.de.md LICENSE dist/
       - uses: actions/upload-artifact@v7
         with:

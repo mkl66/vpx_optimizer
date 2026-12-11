@@ -109,3 +109,9 @@ cargo build --release
 libopus is built along and needs cmake; `.cargo/config.toml` points to the cmake of the Visual Studio Build Tools.
 
 Comparing two tables stream by stream: `cargo run --release --example compare -- a.vpx b.vpx`
+
+## Graphical front end
+
+`vpx_optimizer_gui` (build with `cargo build --release --features gui`, or take it from the release) picks tables
+(button or drag and drop), the options and the language, runs `vpx_optimizer` for every table and shows its output.
+It looks for `vpx_optimizer` next to itself, then in PATH.
