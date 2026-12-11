@@ -27,7 +27,7 @@ jobs:
       # .cargo/config.toml points CMAKE to a local Visual Studio path; the runners have cmake in PATH
       CMAKE: cmake
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build
@@ -38,7 +38,7 @@ jobs:
           mkdir dist
           cp "target/release/${{ matrix.exe }}" dist/
           cp README.md README.de.md LICENSE dist/
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.asset }}
           path: dist/*
@@ -48,13 +48,13 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: artifacts
       - name: Zip
         run: |
           cd artifacts
           for d in */; do (cd "$d" && zip -r "../${d%/}.zip" .); done
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           files: artifacts/*.zip
