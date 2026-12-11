@@ -114,3 +114,16 @@ Vergleich zweier Tische Stream für Stream: `cargo run --release --example compa
 `vpx_optimizer_gui` (Bauen mit `cargo build --release --features gui`, oder aus dem Release) wählt Tische (Knopf oder
 Drag & Drop), Optionen und Sprache, startet `vpx_optimizer` für jeden Tisch und zeigt dessen Ausgabe. Es sucht
 `vpx_optimizer` neben sich, dann im PATH.
+
+Die Oberfläche hat drei Reiter; die ersten beiden ersetzen die PowerShell-Scripte `VPX-Ersparnis.ps1` und `VPX-Optimieren.ps1`:
+
+- **Analyse:** analysiert alle Tische eines Verzeichnisses (auf Wunsch mit Unterverzeichnissen) und legt das Ergebnis als
+  `analyze.csv` in diesem Verzeichnis ab (gleiches Format wie beim Script, nach jedem Tisch gespeichert; unveränderte
+  Tische werden beim nächsten Lauf übersprungen). Die Ergebnisse stehen in einer scrollbaren Liste, nach eingesparten
+  Bytes absteigend sortiert.
+- **Optimierung:** optimiert die Tische eines Verzeichnisses, deren Ersparnis in `analyze.csv` über einer Schwelle (MB)
+  liegt, auf Wunsch mit Backup (`(old).vpx`) und Überschreiben vorhandener `(optimized).vpx`.
+- **Einzelne Tische:** die Optionen des Kommandozeilenprogramms für gewählte Dateien.
+
+Die letzten Verzeichnisse, die Schwelle, die Optionen und die Sprache merkt sich das Programm (`gui.ini` im
+Konfigurationsordner des Benutzers).

@@ -1,0 +1,473 @@
+//! The functions of the PowerShell scripts VPX-Ersparnis.ps1 (analyse a folder, keep `analyze.csv`) and
+//! VPX-Optimieren.ps1 (optimize the tables whose saving is above a threshold), run on a worker thread.
+//! The CSV has the format of the script (';' separated, UTF-8 with BOM), so both can read each other's files.
+
+use chrono::{DateTime, Local, NaiveDateTime, Timelike};
+use std::collections::HashMap;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
+
+pub const CSV_NAME: &str = "analyze.csv";
+const TIME_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
+const MB: f64 = 1024.0 * 1024.0;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Lang {
+    English,
+    German,
+    French,
+}
+
+pub fn tr(lang: Lang, en: &'static str, de: &'static str, fr: &'static str) -> &'static str {
+    match lang {
+        Lang::English => en,
+        Lang::German => de,
+        Lang::French => fr,
+    }
+}
+
+/// One analysed table (a line of analyze.csv)
+#[derive(Clone)]
+pub struct Row {
+    pub name: String,
+    pub stamp: NaiveDateTime,
+    pub old: Option<f64>,
+    pub new: Option<f64>,
+    pub saved: Option<f64>,
+    pub status: String,
+    pub analysed: String,
+    pub path: PathBuf,
+}
+
+/// One table of an optimization run
+#[derive(Clone)]
+pub struct OptRow {
+    pub name: String,
+    pub expected: f64,
+    pub before: Option<f64>,
+    pub after: Option<f64>,
+    pub status: String,
+    pub ok: bool,
+}
+
+pub enum Msg {
+    /// A line of the output (single tables tab)
+    Line(String),
+    /// What the optimizer writes to stderr
+    Progress(String),
+    /// Which table is being processed
+    Status(String),
+    Table(usize, usize),
+    Rows(Vec<Row>),
+    OptRows(Vec<OptRow>),
+    Finished,
+}
+
+// ---------------------------------------------------------------------------------------------
+// CSV
+
+fn parse_csv(text: &str) -> Vec<Vec<String>> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let (mut rows, mut row, mut field, mut quoted) = (Vec::new(), Vec::new(), String::new(), false);
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (c, quoted) {
+            ('"', true) if chars.peek() == Some(&'"') => {
+                field.push('"');
+                chars.next();
+            }
+            ('"', _) => quoted = !quoted,
+            (';', false) => row.push(std::mem::take(&mut field)),
+            ('\r', false) => {}
+            ('\n', false) => {
+                row.push(std::mem::take(&mut field));
+                rows.push(std::mem::take(&mut row));
+            }
+            _ => field.push(c),
+        }
+    }
+    if !field.is_empty() || !row.is_empty() {
+        row.push(field);
+        rows.push(row);
+    }
+    rows
+}
+
+fn mb_field(s: &str) -> Option<f64> {
+    let s = s.trim();
+    if s.is_empty() { None } else { s.replace(',', ".").parse::<f64>().ok().map(|v| v * MB) }
+}
+
+pub fn read_csv(path: &Path) -> Vec<Row> {
+    let Ok(bytes) = std::fs::read(path) else { return Vec::new() };
+    let rows = parse_csv(&String::from_utf8_lossy(&bytes));
+    let Some(header) = rows.first() else { return Vec::new() };
+    let col = |name: &str| header.iter().position(|h| h == name);
+    let (Some(name), Some(stamp), Some(old), Some(new), Some(saved), Some(status), Some(file)) =
+        (col("Tisch"), col("Zeitstempel"), col("Größe alt (MB)"), col("Größe neu (MB)"), col("Eingespart (MB)"), col("Status"), col("Pfad"))
+    else {
+        return Vec::new();
+    };
+    let analysed = col("Analysiert am");
+    rows[1..]
+        .iter()
+        .filter(|r| r.len() > file && !r[file].is_empty())
+        .filter_map(|r| {
+            Some(Row {
+                name: r[name].clone(),
+                stamp: NaiveDateTime::parse_from_str(&r[stamp], TIME_FORMAT).ok()?,
+                old: mb_field(&r[old]),
+                new: mb_field(&r[new]),
+                saved: mb_field(&r[saved]),
+                status: r[status].clone(),
+                analysed: analysed.and_then(|a| r.get(a)).cloned().unwrap_or_default(),
+                path: PathBuf::from(&r[file]),
+            })
+        })
+        .collect()
+}
+
+pub fn write_csv(path: &Path, rows: &[Row], comma: bool) -> std::io::Result<()> {
+    let num = |v: f64| {
+        let s = format!("{:.1}", v / MB);
+        if comma { s.replace('.', ",") } else { s }
+    };
+    let q = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+    let mut sorted: Vec<&Row> = rows.iter().collect();
+    sorted.sort_by_key(|r| r.name.to_lowercase());
+    let mut out = String::from("\u{feff}");
+    out.push_str(&["Tisch", "Zeitstempel", "Größe alt (MB)", "Größe neu (MB)", "Eingespart (MB)", "Prozent", "Status", "Analysiert am", "Pfad"].map(q).join(";"));
+    out.push_str("\r\n");
+    for r in sorted {
+        let opt = |v: Option<f64>| v.map(num).unwrap_or_default();
+        let percent = match (r.saved, r.old) {
+            (Some(s), Some(o)) if o > 0.0 => num(100.0 * s / o * MB),
+            _ => String::new(),
+        };
+        let fields = [
+            r.name.clone(),
+            r.stamp.format(TIME_FORMAT).to_string(),
+            opt(r.old),
+            opt(r.new),
+            opt(r.saved),
+            percent,
+            r.status.clone(),
+            r.analysed.clone(),
+            r.path.display().to_string(),
+        ];
+        out.push_str(&fields.iter().map(|f| q(f)).collect::<Vec<_>>().join(";"));
+        out.push_str("\r\n");
+    }
+    let tmp = path.with_extension("csv.tmp");
+    std::fs::write(&tmp, out)?;
+    std::fs::rename(&tmp, path)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tables and running the optimizer
+
+fn file_stamp(path: &Path) -> Option<NaiveDateTime> {
+    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+    DateTime::<Local>::from(modified).naive_local().with_nanosecond(0)
+}
+
+fn collect_tables(dir: &Path, recurse: bool, include_optimized: bool, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            if recurse {
+                collect_tables(&p, true, include_optimized, out);
+            }
+        } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("vpx")) {
+            let stem = p.file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
+            if include_optimized || !(stem.ends_with("(old)") || stem.ends_with("(optimized)")) {
+                out.push(p);
+            }
+        }
+    }
+}
+
+fn run(exe: &Path, args: &[String], table: &Path, stop: &AtomicBool, tx: &Sender<Msg>) -> (bool, String, bool) {
+    let mut cmd = Command::new(exe);
+    cmd.args(args).arg(table).stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return (false, format!("{}: {e}", exe.display()), false),
+    };
+    let mut stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let out_thread = std::thread::spawn(move || {
+        let mut v = Vec::new();
+        let _ = stdout.read_to_end(&mut v);
+        String::from_utf8_lossy(&v).into_owned()
+    });
+    let tx2 = tx.clone();
+    let err_thread = std::thread::spawn(move || {
+        let (mut buf, mut line) = ([0u8; 2048], Vec::new());
+        while let Ok(n) = stderr.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            for &b in &buf[..n] {
+                if b == b'\r' || b == b'\n' {
+                    let t = String::from_utf8_lossy(&line).trim().to_string();
+                    if !t.is_empty() {
+                        let _ = tx2.send(Msg::Progress(t));
+                    }
+                    line.clear();
+                } else {
+                    line.push(b);
+                }
+            }
+        }
+    });
+    let mut cancelled = false;
+    let success = loop {
+        if stop.load(Ordering::Relaxed) && !cancelled {
+            cancelled = true;
+            let _ = child.kill();
+        }
+        match child.try_wait() {
+            Ok(Some(s)) => break s.success(),
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            Err(_) => break false,
+        }
+    };
+    let out = out_thread.join().unwrap_or_default();
+    let _ = err_thread.join();
+    (success, out, cancelled)
+}
+
+fn last_line(text: &str) -> String {
+    text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string()
+}
+
+/// The sizes of the 'VPX file' line of the optimizer's English output, in bytes
+fn parse_sizes(out: &str) -> Option<(f64, f64)> {
+    let line = out.lines().find(|l| l.trim_start().starts_with("VPX file"))?;
+    let t: Vec<&str> = line.trim_start().trim_start_matches("VPX file").split_whitespace().collect();
+    let size = |n: &str, unit: &str| {
+        let v: f64 = n.parse().ok()?;
+        Some(v * match unit { "GB" => 1024.0 * MB, "MB" => MB, "KB" => 1024.0, _ => 1.0 })
+    };
+    (t.len() >= 5 && t[2] == "->").then(|| Some((size(t[0], t[1])?, size(t[3], t[4])?)))?
+}
+
+pub fn sort_rows(rows: &mut [Row]) {
+    rows.sort_by(|a, b| b.saved.unwrap_or(-1.0).total_cmp(&a.saved.unwrap_or(-1.0)));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Analysis (VPX-Ersparnis.ps1)
+
+pub struct AnalyseJob {
+    pub exe: PathBuf,
+    pub dir: PathBuf,
+    pub recurse: bool,
+    pub include_optimized: bool,
+    pub extra: Vec<String>,
+    pub comma: bool,
+    pub lang: Lang,
+}
+
+pub fn analyse(job: AnalyseJob, stop: Arc<AtomicBool>, tx: Sender<Msg>) {
+    let csv = job.dir.join(CSV_NAME);
+    let mut db: HashMap<PathBuf, Row> = read_csv(&csv).into_iter().map(|r| (r.path.clone(), r)).collect();
+    let snapshot = |db: &HashMap<PathBuf, Row>| {
+        let mut v: Vec<Row> = db.values().cloned().collect();
+        sort_rows(&mut v);
+        v
+    };
+    let mut tables = Vec::new();
+    collect_tables(&job.dir, job.recurse, job.include_optimized, &mut tables);
+    tables.sort();
+    if tables.is_empty() {
+        let _ = tx.send(Msg::Status(tr(job.lang, "No VPX tables found in this folder.", "Keine VPX-Tische in diesem Verzeichnis gefunden.", "Aucune table VPX dans ce dossier.").into()));
+        let _ = tx.send(Msg::Finished);
+        return;
+    }
+    let todo: Vec<&PathBuf> = tables.iter().filter(|t| db.get(*t).is_none_or(|e| file_stamp(t).is_some_and(|s| s > e.stamp))).collect();
+    let new = todo.iter().filter(|t| !db.contains_key(**t)).count();
+    let _ = tx.send(Msg::Rows(snapshot(&db)));
+    let found = format!(
+        "{} {}: {new} {}, {} {}, {} {}",
+        tables.len(),
+        tr(job.lang, "tables found", "Tische gefunden", "tables trouvées"),
+        tr(job.lang, "new", "neu", "nouvelles"),
+        todo.len() - new,
+        tr(job.lang, "changed", "geändert", "modifiées"),
+        tables.len() - todo.len(),
+        tr(job.lang, "already analysed", "bereits analysiert", "déjà analysées"),
+    );
+    let _ = tx.send(Msg::Status(found));
+    let mut args = vec!["-a".to_string(), "--no-color".to_string()];
+    args.extend(job.extra.iter().cloned());
+    for (i, table) in todo.iter().enumerate() {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let name = table.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let _ = tx.send(Msg::Table(i + 1, todo.len()));
+        let _ = tx.send(Msg::Status(name.clone()));
+        let (ok, out, cancelled) = run(&job.exe, &args, table, &stop, &tx);
+        if cancelled {
+            break;
+        }
+        let old = std::fs::metadata(table).map(|m| m.len() as f64).unwrap_or(0.0);
+        let (new, saved, status) = match parse_sizes(&out).filter(|_| ok) {
+            Some((o, n)) => {
+                let saved = (o - n).max(0.0);
+                (Some(old - saved), Some(saved), "OK".to_string())
+            }
+            None => (None, None, format!("Fehler: {}", last_line(&out))),
+        };
+        let Some(stamp) = file_stamp(table) else { continue };
+        db.insert(
+            (*table).clone(),
+            Row { name, stamp, old: Some(old), new, saved, status, analysed: Local::now().format(TIME_FORMAT).to_string(), path: (*table).clone() },
+        );
+        let rows: Vec<Row> = db.values().cloned().collect();
+        if let Err(e) = write_csv(&csv, &rows, job.comma) {
+            let _ = tx.send(Msg::Status(format!("{}: {e}", csv.display())));
+            break;
+        }
+        let _ = tx.send(Msg::Rows(snapshot(&db)));
+    }
+    let _ = tx.send(Msg::Finished);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Optimization (VPX-Optimieren.ps1)
+
+pub struct OptimizeJob {
+    pub exe: PathBuf,
+    pub dir: PathBuf,
+    pub recurse: bool,
+    pub threshold_mb: f64,
+    pub backup: bool,
+    pub force: bool,
+    pub extra: Vec<String>,
+    pub lang: Lang,
+}
+
+fn sibling(table: &Path, suffix: &str) -> PathBuf {
+    let stem = table.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    table.with_file_name(format!("{stem}{suffix}"))
+}
+
+pub fn optimize(job: OptimizeJob, stop: Arc<AtomicBool>, tx: Sender<Msg>) {
+    let l = job.lang;
+    let finish = |text: &str| {
+        let _ = tx.send(Msg::Status(text.to_string()));
+        let _ = tx.send(Msg::Finished);
+    };
+    let csv = job.dir.join(CSV_NAME);
+    if !csv.exists() {
+        return finish(tr(l, "analyze.csv not found in this folder: run the analysis first.", "analyze.csv nicht in diesem Verzeichnis gefunden: zuerst die Analyse ausführen.", "analyze.csv introuvable dans ce dossier : lancer d'abord l'analyse."));
+    }
+    let dir = job.dir.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase();
+    let rows: Vec<Row> = read_csv(&csv)
+        .into_iter()
+        .filter(|r| {
+            let parent = r.path.parent().map(|p| p.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase()).unwrap_or_default();
+            parent == dir || (job.recurse && (parent.starts_with(&format!("{dir}\\")) || parent.starts_with(&format!("{dir}/"))))
+        })
+        .collect();
+    let mut candidates: Vec<(Row, f64)> = Vec::new();
+    let mut results: Vec<OptRow> = Vec::new();
+    for r in rows {
+        let saved = r.saved.unwrap_or(0.0);
+        if r.status != "OK" || r.saved.is_none() || saved <= job.threshold_mb * MB {
+            continue;
+        }
+        let reason = if !r.path.exists() {
+            Some(tr(l, "file no longer exists", "Datei nicht mehr vorhanden", "le fichier n'existe plus"))
+        } else if file_stamp(&r.path) != Some(r.stamp) {
+            Some(tr(l, "file changed since the analysis (analyse again)", "Datei seit der Analyse geändert (Analyse erneut ausführen)", "fichier modifié depuis l'analyse (relancer l'analyse)"))
+        } else if !job.force && sibling(&r.path, " (optimized).vpx").exists() {
+            Some(tr(l, "'(optimized).vpx' already exists (use 'overwrite')", "'(optimized).vpx' existiert bereits ('überschreiben' wählen)", "'(optimized).vpx' existe déjà (choisir 'écraser')"))
+        } else if job.backup && sibling(&r.path, " (old).vpx").exists() {
+            Some(tr(l, "'(old).vpx' already exists, backup not possible", "'(old).vpx' existiert bereits, Backup nicht möglich", "'(old).vpx' existe déjà, sauvegarde impossible"))
+        } else {
+            None
+        };
+        match reason {
+            Some(why) => results.push(OptRow { name: r.name.clone(), expected: saved, before: None, after: None, status: format!("{}: {why}", tr(l, "skipped", "übersprungen", "ignorée")), ok: false }),
+            None => candidates.push((r, saved)),
+        }
+    }
+    candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let waiting = tr(l, "waiting", "wartet", "en attente");
+    let mut view: Vec<OptRow> = candidates
+        .iter()
+        .map(|(r, s)| OptRow { name: r.name.clone(), expected: *s, before: None, after: None, status: waiting.into(), ok: false })
+        .collect();
+    let skipped = results;
+    let publish = |view: &Vec<OptRow>| {
+        let mut all = view.clone();
+        all.extend(skipped.iter().cloned());
+        let _ = tx.send(Msg::OptRows(all));
+    };
+    publish(&view);
+    if candidates.is_empty() {
+        return finish(tr(l, "No table saves more than the threshold.", "Kein Tisch spart mehr als die Schwelle.", "Aucune table n'économise plus que le seuil."));
+    }
+    let mut args = vec!["--no-color".to_string()];
+    args.extend(job.extra.iter().cloned());
+    if job.backup {
+        args.push("-b".into());
+    }
+    for (i, (r, _)) in candidates.iter().enumerate() {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let _ = tx.send(Msg::Table(i + 1, candidates.len()));
+        let _ = tx.send(Msg::Status(r.name.clone()));
+        view[i].status = tr(l, "running ...", "läuft ...", "en cours ...").into();
+        publish(&view);
+        let out_path = sibling(&r.path, " (optimized).vpx");
+        let created_by_us = !out_path.exists();
+        let before = std::fs::metadata(&r.path).map(|m| m.len() as f64).unwrap_or(0.0);
+        let (ok, out, cancelled) = run(&job.exe, &args, &r.path, &stop, &tx);
+        if cancelled {
+            // Remove what the cancelled run left (the original is unchanged)
+            let tmp = r.path.with_file_name(format!("{}.optimizing", r.path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()));
+            let _ = std::fs::remove_file(tmp);
+            if !job.backup && created_by_us {
+                let _ = std::fs::remove_file(&out_path);
+            }
+            view[i].status = tr(l, "cancelled", "abgebrochen", "annulé").into();
+            break;
+        }
+        let target = if job.backup { r.path.clone() } else { out_path.clone() };
+        let done = ok && target.exists() && (!job.backup || sibling(&r.path, " (old).vpx").exists());
+        if done {
+            let after = std::fs::metadata(&target).map(|m| m.len() as f64).unwrap_or(0.0);
+            view[i].before = Some(before);
+            view[i].after = Some(after);
+            view[i].status = tr(l, "optimized", "optimiert", "optimisée").into();
+            view[i].ok = true;
+        } else {
+            view[i].status = format!("{}: {}", tr(l, "error", "Fehler", "erreur"), last_line(&out));
+            if created_by_us && !job.backup {
+                let _ = std::fs::remove_file(&out_path);
+            }
+        }
+        publish(&view);
+    }
+    for v in view.iter_mut().filter(|v| v.status == waiting) {
+        v.status = tr(l, "not run", "nicht ausgeführt", "non exécutée").into();
+    }
+    publish(&view);
+    let _ = tx.send(Msg::Finished);
+}

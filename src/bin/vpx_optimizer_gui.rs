@@ -1,86 +1,232 @@
-//! Graphical front end of VPX Optimizer: picks tables and options, runs `vpx_optimizer` for each table
-//! and shows its output. The optimizer itself stays the command line program next to this one.
+//! Graphical front end of VPX Optimizer. Three tabs:
+//! - single tables: pick tables and options, run `vpx_optimizer` on each and show its output,
+//! - analysis: the function of VPX-Ersparnis.ps1 (analyse a folder, results in `analyze.csv` there),
+//! - optimization: the function of VPX-Optimieren.ps1 (optimize the tables above a saving threshold).
+//!
+//! The optimizer itself stays the command line program next to this one.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+#[path = "../gui/batch.rs"]
+mod batch;
+
+use batch::{AnalyseJob, Lang, Msg, OptRow, OptimizeJob, Row, tr};
 use eframe::egui;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Lang {
-    English,
-    German,
-    French,
-}
-
-enum Msg {
-    /// A line of the optimizer's output
-    Line(String),
-    /// Progress text of the optimizer (the line that is rewritten in place)
-    Progress(String),
-    /// Starting table n of m
-    Table(usize, usize),
-    Finished,
+enum Tab {
+    Tables,
+    Analyse,
+    Optimize,
 }
 
 struct App {
     lang: Lang,
-    tables: Vec<PathBuf>,
-    analyse: bool,
-    backup: bool,
+    tab: Tab,
+    // options shared by all tabs
     no_sounds: bool,
     no_images: bool,
     mono_only: bool,
     force_images: bool,
     no_table_fixes: bool,
     ball_mapping: bool,
+    // single tables
+    tables: Vec<PathBuf>,
+    analyse_only: bool,
+    backup: bool,
     verbose: bool,
     log: String,
+    // analysis
+    a_path: String,
+    a_recurse: bool,
+    a_include_optimized: bool,
+    rows: Vec<Row>,
+    rows_for: String,
+    // optimization
+    o_path: String,
+    o_recurse: bool,
+    o_threshold: String,
+    o_backup: bool,
+    o_force: bool,
+    opt_rows: Vec<OptRow>,
+    // run state
+    status: String,
     progress: String,
     table_no: (usize, usize),
     running: bool,
     stop: Arc<AtomicBool>,
     rx: Option<Receiver<Msg>>,
+    saved_config: String,
+}
+
+fn config_file() -> Option<PathBuf> {
+    let base = if cfg!(windows) {
+        std::env::var_os("APPDATA").map(PathBuf::from)
+    } else {
+        std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+    };
+    base.map(|b| b.join("vpx_optimizer").join("gui.ini"))
 }
 
 impl App {
     fn new() -> Self {
-        let lang = match std::env::var("LANG").or_else(|_| std::env::var("LC_ALL")).unwrap_or_default().to_lowercase() {
+        let default_lang = match std::env::var("LANG").unwrap_or_default().to_lowercase() {
             l if l.starts_with("de") => Lang::German,
             l if l.starts_with("fr") => Lang::French,
+            l if l.starts_with("en") => Lang::English,
+            _ if cfg!(windows) => Lang::German,
             _ => Lang::English,
         };
-        Self {
-            lang,
-            tables: Vec::new(),
-            analyse: false,
-            backup: false,
+        let mut app = Self {
+            lang: default_lang,
+            tab: Tab::Tables,
             no_sounds: false,
             no_images: false,
             mono_only: false,
             force_images: false,
             no_table_fixes: false,
             ball_mapping: false,
+            tables: Vec::new(),
+            analyse_only: false,
+            backup: false,
             verbose: false,
             log: String::new(),
+            a_path: String::new(),
+            a_recurse: false,
+            a_include_optimized: false,
+            rows: Vec::new(),
+            rows_for: String::new(),
+            o_path: String::new(),
+            o_recurse: false,
+            o_threshold: "20".into(),
+            o_backup: false,
+            o_force: false,
+            opt_rows: Vec::new(),
+            status: String::new(),
             progress: String::new(),
             table_no: (0, 0),
             running: false,
             stop: Arc::new(AtomicBool::new(false)),
             rx: None,
+            saved_config: String::new(),
+        };
+        if let Some(text) = config_file().and_then(|f| std::fs::read_to_string(f).ok()) {
+            app.apply_config(&text);
+        }
+        app.saved_config = app.config_text();
+        app
+    }
+
+    /// What the program remembers: language, the last paths and the settings of the analysis / optimization
+    fn config_text(&self) -> String {
+        let b = |v: bool| if v { "1" } else { "0" };
+        let lang = match self.lang {
+            Lang::English => "en",
+            Lang::German => "de",
+            Lang::French => "fr",
+        };
+        let tab = match self.tab {
+            Tab::Tables => 0,
+            Tab::Analyse => 1,
+            Tab::Optimize => 2,
+        };
+        [
+            format!("lang={lang}"),
+            format!("tab={tab}"),
+            format!("analyse_path={}", self.a_path),
+            format!("analyse_recurse={}", b(self.a_recurse)),
+            format!("analyse_include_optimized={}", b(self.a_include_optimized)),
+            format!("optimize_path={}", self.o_path),
+            format!("optimize_recurse={}", b(self.o_recurse)),
+            format!("threshold_mb={}", self.o_threshold),
+            format!("optimize_backup={}", b(self.o_backup)),
+            format!("optimize_force={}", b(self.o_force)),
+            format!("no_sounds={}", b(self.no_sounds)),
+            format!("no_images={}", b(self.no_images)),
+            format!("mono_only={}", b(self.mono_only)),
+            format!("force_images={}", b(self.force_images)),
+            format!("no_table_fixes={}", b(self.no_table_fixes)),
+            format!("ball_mapping={}", b(self.ball_mapping)),
+            String::new(),
+        ]
+        .join("\n")
+    }
+
+    fn apply_config(&mut self, text: &str) {
+        for line in text.lines() {
+            let Some((k, v)) = line.split_once('=') else { continue };
+            let on = v == "1";
+            match k {
+                "lang" => {
+                    self.lang = match v {
+                        "de" => Lang::German,
+                        "fr" => Lang::French,
+                        _ => Lang::English,
+                    }
+                }
+                "tab" => {
+                    self.tab = match v {
+                        "1" => Tab::Analyse,
+                        "2" => Tab::Optimize,
+                        _ => Tab::Tables,
+                    }
+                }
+                "analyse_path" => self.a_path = v.into(),
+                "analyse_recurse" => self.a_recurse = on,
+                "analyse_include_optimized" => self.a_include_optimized = on,
+                "optimize_path" => self.o_path = v.into(),
+                "optimize_recurse" => self.o_recurse = on,
+                "threshold_mb" => self.o_threshold = v.into(),
+                "optimize_backup" => self.o_backup = on,
+                "optimize_force" => self.o_force = on,
+                "no_sounds" => self.no_sounds = on,
+                "no_images" => self.no_images = on,
+                "mono_only" => self.mono_only = on,
+                "force_images" => self.force_images = on,
+                "no_table_fixes" => self.no_table_fixes = on,
+                "ball_mapping" => self.ball_mapping = on,
+                _ => {}
+            }
         }
     }
 
-    fn t<'a>(&self, en: &'a str, de: &'a str, fr: &'a str) -> &'a str {
-        match self.lang {
-            Lang::English => en,
-            Lang::German => de,
-            Lang::French => fr,
+    fn save_config(&mut self) {
+        let text = self.config_text();
+        if text != self.saved_config {
+            if let Some(f) = config_file() {
+                if let Some(dir) = f.parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+                let _ = std::fs::write(f, &text);
+            }
+            self.saved_config = text;
         }
+    }
+
+    fn t(&self, en: &'static str, de: &'static str, fr: &'static str) -> &'static str {
+        tr(self.lang, en, de, fr)
+    }
+
+    fn comma(&self) -> bool {
+        self.lang != Lang::English
+    }
+
+    fn size(&self, bytes: Option<f64>) -> String {
+        let Some(v) = bytes else { return "-".into() };
+        let (a, sign) = (v.abs(), if v < 0.0 { "-" } else { "" });
+        let text = if a >= 1073741824.0 {
+            format!("{sign}{:.2} GB", a / 1073741824.0)
+        } else if a >= 1048576.0 {
+            format!("{sign}{:.1} MB", a / 1048576.0)
+        } else {
+            format!("{sign}{:.0} KB", a / 1024.0)
+        };
+        if self.comma() { text.replace('.', ",") } else { text }
     }
 
     fn add(&mut self, path: PathBuf) {
@@ -90,37 +236,81 @@ impl App {
         }
     }
 
-    fn arguments(&self) -> Vec<String> {
-        let mut a = vec!["--no-color".to_string()];
-        let flags = [
-            (self.analyse, "-a"),
-            (self.backup && !self.analyse, "-b"),
+    /// The options every tab passes to the optimizer
+    fn common_args(&self) -> Vec<String> {
+        [
             (self.no_sounds, "--no-sounds"),
             (self.no_images, "--no-images"),
             (self.mono_only, "--mono-only"),
             (self.force_images, "--force-images"),
             (self.no_table_fixes, "--no-table-fixes"),
             (self.ball_mapping, "--ball-mapping"),
-            (self.verbose, "-v"),
-        ];
-        a.extend(flags.iter().filter(|(on, _)| *on).map(|(_, f)| f.to_string()));
-        match self.lang {
-            Lang::English => {}
-            Lang::German => a.push("-g".into()),
-            Lang::French => a.push("-f".into()),
-        }
-        a
+        ]
+        .iter()
+        .filter(|(on, _)| *on)
+        .map(|(_, f)| f.to_string())
+        .collect()
     }
 
-    fn start(&mut self) {
+    fn begin(&mut self) -> (Sender<Msg>, Arc<AtomicBool>) {
         let (tx, rx) = channel();
         self.rx = Some(rx);
         self.running = true;
-        self.log.clear();
+        self.status.clear();
         self.progress.clear();
+        self.table_no = (0, 0);
         self.stop.store(false, Ordering::Relaxed);
-        let (tables, args, stop) = (self.tables.clone(), self.arguments(), self.stop.clone());
+        (tx, self.stop.clone())
+    }
+
+    fn start_tables(&mut self) {
+        self.log.clear();
+        let mut args = vec!["--no-color".to_string()];
+        args.extend(self.common_args());
+        for (on, f) in [(self.analyse_only, "-a"), (self.backup && !self.analyse_only, "-b"), (self.verbose, "-v")] {
+            if on {
+                args.push(f.into());
+            }
+        }
+        match self.lang {
+            Lang::English => {}
+            Lang::German => args.push("-g".into()),
+            Lang::French => args.push("-f".into()),
+        }
+        let tables = self.tables.clone();
+        let (tx, stop) = self.begin();
         std::thread::spawn(move || worker(tables, args, stop, tx));
+    }
+
+    fn start_analyse(&mut self) {
+        let job = AnalyseJob {
+            exe: optimizer_path(),
+            dir: PathBuf::from(self.a_path.trim()),
+            recurse: self.a_recurse,
+            include_optimized: self.a_include_optimized,
+            extra: self.common_args(),
+            comma: self.comma(),
+            lang: self.lang,
+        };
+        let (tx, stop) = self.begin();
+        std::thread::spawn(move || batch::analyse(job, stop, tx));
+    }
+
+    fn start_optimize(&mut self) {
+        let threshold = self.o_threshold.trim().replace(',', ".").parse::<f64>().unwrap_or(0.0).max(0.0);
+        let job = OptimizeJob {
+            exe: optimizer_path(),
+            dir: PathBuf::from(self.o_path.trim()),
+            recurse: self.o_recurse,
+            threshold_mb: threshold,
+            backup: self.o_backup,
+            force: self.o_force,
+            extra: self.common_args(),
+            lang: self.lang,
+        };
+        self.opt_rows.clear();
+        let (tx, stop) = self.begin();
+        std::thread::spawn(move || batch::optimize(job, stop, tx));
     }
 
     fn poll(&mut self) {
@@ -133,7 +323,10 @@ impl App {
                     self.log.push('\n');
                 }
                 Msg::Progress(p) => self.progress = p,
+                Msg::Status(s) => self.status = s,
                 Msg::Table(n, m) => self.table_no = (n, m),
+                Msg::Rows(r) => self.rows = r,
+                Msg::OptRows(r) => self.opt_rows = r,
                 Msg::Finished => finished = true,
             }
         }
@@ -143,6 +336,256 @@ impl App {
             self.rx = None;
         }
     }
+
+    fn pick_folder(&self, current: &str) -> Option<String> {
+        let mut dialog = rfd::FileDialog::new();
+        if !current.trim().is_empty() && Path::new(current.trim()).is_dir() {
+            dialog = dialog.set_directory(current.trim());
+        }
+        dialog.pick_folder().map(|p| p.display().to_string())
+    }
+
+    fn option_boxes(&mut self, ui: &mut egui::Ui) {
+        let l = self.lang;
+        ui.add_enabled_ui(!self.running, |ui| {
+            ui.checkbox(&mut self.no_sounds, tr(l, "Leave sounds alone", "Sounds nicht anfassen", "Ne pas toucher aux sons"));
+            ui.checkbox(&mut self.no_images, tr(l, "Leave images alone", "Bilder nicht anfassen", "Ne pas toucher aux images"));
+            ui.checkbox(&mut self.mono_only, tr(l, "Sounds: only fix the mono error", "Sounds: nur den Mono-Fehler beheben", "Sons : corriger seulement l'erreur mono"));
+            ui.checkbox(&mut self.force_images, tr(l, "Convert images even if not smaller", "Bilder auch umwandeln, wenn nicht kleiner", "Convertir les images même si plus grandes"));
+            ui.checkbox(&mut self.no_table_fixes, tr(l, "No fixes of the table and its parts", "Keine Korrekturen an Tisch und Objekten", "Pas de corrections de la table et des objets"));
+            ui.checkbox(&mut self.ball_mapping, tr(l, "Also turn off the ball's spherical mapping (changes its look)", "Auch 'spherical mapping' der Kugel abschalten (ändert das Aussehen)", "Désactiver aussi le 'spherical mapping' de la bille (change l'aspect)"));
+        });
+    }
+
+    fn run_bar(&mut self, ui: &mut egui::Ui, label: &str, can_start: bool, start: fn(&mut App)) {
+        ui.horizontal(|ui| {
+            if self.running {
+                if ui.button(self.t("Stop", "Abbrechen", "Arrêter")).clicked() {
+                    self.stop.store(true, Ordering::Relaxed);
+                }
+                ui.spinner();
+                let n = if self.table_no.1 > 0 { format!("{}/{}  ", self.table_no.0, self.table_no.1) } else { String::new() };
+                ui.label(format!("{n}{}  {}", self.status, self.progress));
+            } else {
+                if ui.add_enabled(can_start, egui::Button::new(label)).clicked() {
+                    start(self);
+                }
+                ui.label(&self.status);
+            }
+        });
+    }
+
+    fn folder_row(&mut self, ui: &mut egui::Ui, analyse: bool) {
+        let l = self.lang;
+        ui.horizontal(|ui| {
+            ui.label(tr(l, "Folder:", "Verzeichnis:", "Dossier :"));
+            let running = self.running;
+            let current = if analyse { self.a_path.clone() } else { self.o_path.clone() };
+            let width = (ui.available_width() - 110.0).max(100.0);
+            let field = if analyse { &mut self.a_path } else { &mut self.o_path };
+            ui.add_enabled(!running, egui::TextEdit::singleline(field).desired_width(width));
+            if ui.add_enabled(!running, egui::Button::new(tr(l, "Browse ...", "Wählen ...", "Parcourir ..."))).clicked() {
+                if let Some(p) = self.pick_folder(&current) {
+                    if analyse {
+                        self.a_path = p
+                    } else {
+                        self.o_path = p
+                    }
+                }
+            }
+        });
+    }
+
+    fn tables_tab(&mut self, ui: &mut egui::Ui) {
+        let l = self.lang;
+        ui.horizontal(|ui| {
+            ui.add_enabled_ui(!self.running, |ui| {
+                if ui.button(tr(l, "Add tables ...", "Tische hinzufügen ...", "Ajouter des tables ...")).clicked() {
+                    if let Some(files) = rfd::FileDialog::new().add_filter("VPX", &["vpx"]).pick_files() {
+                        for f in files {
+                            self.add(f);
+                        }
+                    }
+                }
+                if ui.button(tr(l, "Clear list", "Liste leeren", "Vider la liste")).clicked() {
+                    self.tables.clear();
+                }
+            });
+            ui.label(tr(l, "(or drop .vpx files here)", "(oder .vpx-Dateien hierher ziehen)", "(ou déposer des fichiers .vpx ici)"));
+        });
+        let mut remove = None;
+        egui::ScrollArea::vertical().id_salt("tables").max_height(110.0).auto_shrink([false, true]).show(ui, |ui| {
+            if self.tables.is_empty() {
+                ui.weak(tr(l, "No tables selected", "Keine Tische ausgewählt", "Aucune table sélectionnée"));
+            }
+            for (i, t) in self.tables.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(!self.running, egui::Button::new("x").small()).clicked() {
+                        remove = Some(i);
+                    }
+                    ui.label(t.display().to_string());
+                });
+            }
+        });
+        if let Some(i) = remove {
+            self.tables.remove(i);
+        }
+        ui.separator();
+        ui.add_enabled_ui(!self.running, |ui| {
+            ui.checkbox(&mut self.analyse_only, tr(l, "Analysis only (write nothing)", "Nur analysieren (nichts schreiben)", "Analyse seule (ne rien écrire)"));
+            ui.add_enabled(
+                !self.analyse_only,
+                egui::Checkbox::new(&mut self.backup, tr(l, "Keep the original as '(old).vpx', optimized table gets the original name", "Original als '(old).vpx' behalten, optimierter Tisch bekommt den Originalnamen", "Garder l'original en '(old).vpx', la table optimisée prend son nom")),
+            );
+            ui.checkbox(&mut self.verbose, tr(l, "Verbose output (notes and every conversion)", "Ausführliche Ausgabe (Hinweise und jede Umwandlung)", "Sortie détaillée (remarques et chaque conversion)"));
+        });
+        self.option_boxes(ui);
+        ui.separator();
+        let label = if self.analyse_only { self.t("Analyse", "Analysieren", "Analyser") } else { self.t("Optimize", "Optimieren", "Optimiser") };
+        let can = !self.tables.is_empty();
+        self.run_bar(ui, label, can, App::start_tables);
+        if !self.running && !self.log.is_empty() && ui.button(self.t("Copy output", "Ausgabe kopieren", "Copier la sortie")).clicked() {
+            ui.ctx().copy_text(self.log.clone());
+        }
+        egui::ScrollArea::both().id_salt("log").stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
+            ui.add(egui::Label::new(egui::RichText::new(&self.log).monospace()).wrap_mode(egui::TextWrapMode::Extend));
+        });
+    }
+
+    fn analyse_tab(&mut self, ui: &mut egui::Ui) {
+        let l = self.lang;
+        self.folder_row(ui, true);
+        ui.add_enabled_ui(!self.running, |ui| {
+            ui.checkbox(&mut self.a_recurse, tr(l, "Include subfolders", "Unterverzeichnisse einbeziehen", "Inclure les sous-dossiers"));
+            ui.checkbox(&mut self.a_include_optimized, tr(l, "Also analyse '(old)' and '(optimized)' files", "Auch '(old)'- und '(optimized)'-Dateien analysieren", "Analyser aussi les fichiers '(old)' et '(optimized)'"));
+        });
+        ui.collapsing(tr(l, "More options", "Weitere Optionen", "Autres options"), |ui| self.option_boxes(ui));
+        ui.weak(tr(
+            l,
+            "The results are kept in analyze.csv in this folder; tables that are already analysed and unchanged are skipped.",
+            "Die Ergebnisse stehen in analyze.csv in diesem Verzeichnis; bereits analysierte, unveränderte Tische werden übersprungen.",
+            "Les résultats sont dans analyze.csv dans ce dossier ; les tables déjà analysées et inchangées sont ignorées.",
+        ));
+        let can = Path::new(self.a_path.trim()).is_dir();
+        self.run_bar(ui, self.t("Analyse", "Analysieren", "Analyser"), can, App::start_analyse);
+        ui.separator();
+
+        let ok: Vec<&Row> = self.rows.iter().filter(|r| r.saved.is_some()).collect();
+        let (old, new, saved): (f64, f64, f64) = ok.iter().fold((0.0, 0.0, 0.0), |a, r| (a.0 + r.old.unwrap_or(0.0), a.1 + r.new.unwrap_or(0.0), a.2 + r.saved.unwrap_or(0.0)));
+        if !self.rows.is_empty() {
+            let pct = if old > 0.0 { 100.0 * saved / old } else { 0.0 };
+            let failed = self.rows.len() - ok.len();
+            let pct_text = if self.comma() { format!("{pct:.1}").replace('.', ",") } else { format!("{pct:.1}") };
+            let mut text = format!(
+                "{} ({} {}): {} -> {}, {} {} ({pct_text} %)",
+                self.t("Total", "Summe", "Total"),
+                ok.len(),
+                self.t("tables", "Tische", "tables"),
+                self.size(Some(old)),
+                self.size(Some(new)),
+                self.t("saved", "eingespart", "économisé"),
+                self.size(Some(saved)),
+            );
+            if failed > 0 {
+                text.push_str(&format!(", {failed} {}", self.t("could not be analysed", "nicht analysierbar", "non analysables")));
+            }
+            ui.strong(text);
+        }
+        let headers = [self.t("Table", "Tisch", "Table"), self.t("Date", "Datum", "Date"), self.t("Size", "Größe", "Taille"), self.t("New size", "Neue Größe", "Nouvelle taille"), self.t("Saved", "Eingespart", "Économie"), "%", "Status"];
+        egui::ScrollArea::both().id_salt("rows").auto_shrink([false, false]).show(ui, |ui| {
+            egui::Grid::new("rows_grid").striped(true).num_columns(7).spacing([14.0, 3.0]).show(ui, |ui| {
+                for h in headers {
+                    ui.strong(h);
+                }
+                ui.end_row();
+                for r in &self.rows {
+                    ui.label(&r.name);
+                    ui.label(r.stamp.format("%d.%m.%Y %H:%M").to_string());
+                    right(ui, self.size(r.old));
+                    right(ui, self.size(r.new));
+                    right(ui, self.size(r.saved));
+                    let pct = match (r.saved, r.old) {
+                        (Some(s), Some(o)) if o > 0.0 => format!("{:.1} %", 100.0 * s / o),
+                        _ => "-".into(),
+                    };
+                    right(ui, if self.comma() { pct.replace('.', ",") } else { pct });
+                    ui.label(&r.status);
+                    ui.end_row();
+                }
+            });
+        });
+    }
+
+    fn optimize_tab(&mut self, ui: &mut egui::Ui) {
+        let l = self.lang;
+        self.folder_row(ui, false);
+        ui.add_enabled_ui(!self.running, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(tr(l, "Optimize tables that save more than", "Tische optimieren, die mehr einsparen als", "Optimiser les tables qui économisent plus de"));
+                ui.add(egui::TextEdit::singleline(&mut self.o_threshold).desired_width(50.0));
+                ui.label("MB");
+            });
+            ui.checkbox(&mut self.o_recurse, tr(l, "Include subfolders", "Unterverzeichnisse einbeziehen", "Inclure les sous-dossiers"));
+            ui.checkbox(&mut self.o_backup, tr(l, "Keep the original as '(old).vpx', optimized table gets the original name", "Original als '(old).vpx' behalten, optimierter Tisch bekommt den Originalnamen", "Garder l'original en '(old).vpx', la table optimisée prend son nom"));
+            ui.checkbox(&mut self.o_force, tr(l, "Overwrite existing '(optimized).vpx' files", "Vorhandene '(optimized).vpx' überschreiben", "Écraser les '(optimized).vpx' existants"));
+        });
+        ui.collapsing(tr(l, "More options", "Weitere Optionen", "Autres options"), |ui| self.option_boxes(ui));
+        ui.weak(tr(
+            l,
+            "Uses analyze.csv of the folder (run the analysis first). Options should match those of the analysis.",
+            "Benutzt analyze.csv des Verzeichnisses (vorher die Analyse ausführen). Die Optionen sollten zu denen der Analyse passen.",
+            "Utilise analyze.csv du dossier (lancer d'abord l'analyse). Les options doivent correspondre à celles de l'analyse.",
+        ));
+        let can = Path::new(self.o_path.trim()).is_dir();
+        self.run_bar(ui, self.t("Optimize", "Optimieren", "Optimiser"), can, App::start_optimize);
+        ui.separator();
+
+        let done: Vec<&OptRow> = self.opt_rows.iter().filter(|r| r.ok).collect();
+        if !self.opt_rows.is_empty() {
+            let saved: f64 = done.iter().map(|r| r.before.unwrap_or(0.0) - r.after.unwrap_or(0.0)).sum();
+            let skipped = self.t("skipped", "übersprungen", "ignorée");
+            let expected: f64 = self.opt_rows.iter().filter(|r| !r.status.starts_with(skipped)).map(|r| r.expected).sum();
+            let text = format!(
+                "{} {} {}; {} {}",
+                done.len(),
+                self.t("tables optimized, saved", "Tische optimiert, eingespart", "tables optimisées, économisé"),
+                self.size(Some(saved)),
+                self.t("expected in total", "erwartet insgesamt", "attendu au total"),
+                self.size(Some(expected)),
+            );
+            ui.strong(text);
+        }
+        let headers = [self.t("Table", "Tisch", "Table"), self.t("Expected", "Erwartet", "Attendu"), self.t("Before", "Vorher", "Avant"), self.t("After", "Nachher", "Après"), self.t("Saved", "Eingespart", "Économie"), "Status"];
+        egui::ScrollArea::both().id_salt("opt_rows").auto_shrink([false, false]).show(ui, |ui| {
+            egui::Grid::new("opt_grid").striped(true).num_columns(6).spacing([14.0, 3.0]).show(ui, |ui| {
+                for h in headers {
+                    ui.strong(h);
+                }
+                ui.end_row();
+                for r in &self.opt_rows {
+                    ui.label(&r.name);
+                    right(ui, self.size(Some(r.expected)));
+                    right(ui, self.size(r.before));
+                    right(ui, self.size(r.after));
+                    right(ui, self.size(r.before.zip(r.after).map(|(b, a)| b - a)));
+                    ui.label(&r.status);
+                    ui.end_row();
+                }
+            });
+        });
+    }
+
+    fn tab_text(&self, tab: Tab) -> &'static str {
+        match tab {
+            Tab::Analyse => self.t("Analysis", "Analyse", "Analyse"),
+            Tab::Optimize => self.t("Optimization", "Optimierung", "Optimisation"),
+            Tab::Tables => self.t("Single tables", "Einzelne Tische", "Tables seules"),
+        }
+    }
+}
+
+fn right(ui: &mut egui::Ui, text: String) {
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(text));
 }
 
 /// The optimizer next to this program, else the one in PATH
@@ -173,8 +616,7 @@ fn pump(mut pipe: impl Read, tx: Sender<Msg>, is_stderr: bool) {
         }
         for &b in &buf[..n] {
             match b {
-                b'\n' => flush(&mut line),
-                b'\r' => flush(&mut line),
+                b'\n' | b'\r' => flush(&mut line),
                 _ => line.push(b),
             }
         }
@@ -189,6 +631,7 @@ fn worker(tables: Vec<PathBuf>, args: Vec<String>, stop: Arc<AtomicBool>, tx: Se
             break;
         }
         let _ = tx.send(Msg::Table(i + 1, tables.len()));
+        let _ = tx.send(Msg::Status(table.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
         let _ = tx.send(Msg::Line(format!("=== {} ===", table.display())));
         let mut cmd = Command::new(&exe);
         cmd.arg(table).args(&args).stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::null());
@@ -205,20 +648,22 @@ fn worker(tables: Vec<PathBuf>, args: Vec<String>, stop: Arc<AtomicBool>, tx: Se
             }
         };
         let readers = [
-            child.stdout.take().map(|p| { let tx = tx.clone(); std::thread::spawn(move || pump(p, tx, false)) }),
-            child.stderr.take().map(|p| { let tx = tx.clone(); std::thread::spawn(move || pump(p, tx, true)) }),
+            child.stdout.take().map(|p| {
+                let tx = tx.clone();
+                std::thread::spawn(move || pump(p, tx, false))
+            }),
+            child.stderr.take().map(|p| {
+                let tx = tx.clone();
+                std::thread::spawn(move || pump(p, tx, true))
+            }),
         ];
         loop {
             if stop.load(Ordering::Relaxed) {
                 let _ = child.kill();
             }
             match child.try_wait() {
-                Ok(Some(status)) => {
-                    let _ = status;
-                    break;
-                }
+                Ok(Some(_)) | Err(_) => break,
                 Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
-                Err(_) => break,
             }
         }
         for r in readers.into_iter().flatten() {
@@ -236,14 +681,28 @@ impl eframe::App for App {
         if self.running {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
-        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
-        for p in dropped {
-            self.add(p);
+        if self.tab == Tab::Tables && !self.running {
+            let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
+            for p in dropped {
+                self.add(p);
+            }
+        }
+        // Show the results already stored in the folder
+        if !self.running && self.rows_for != self.a_path {
+            self.rows = batch::read_csv(&Path::new(self.a_path.trim()).join(batch::CSV_NAME));
+            batch::sort_rows(&mut self.rows);
+            self.rows_for = self.a_path.clone();
         }
 
         egui::CentralPanel::default().show(root, |ui| {
             ui.horizontal(|ui| {
                 ui.heading("VPX Optimizer");
+                ui.add_enabled_ui(!self.running, |ui| {
+                    for tab in [Tab::Analyse, Tab::Optimize, Tab::Tables] {
+                        let text = self.tab_text(tab);
+                        ui.selectable_value(&mut self.tab, tab, text);
+                    }
+                });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     egui::ComboBox::from_id_salt("lang")
                         .selected_text(match self.lang {
@@ -259,101 +718,19 @@ impl eframe::App for App {
                 });
             });
             ui.separator();
-
-            // Tables
-            ui.horizontal(|ui| {
-                ui.add_enabled_ui(!self.running, |ui| {
-                    if ui.button(self.t("Add tables ...", "Tische hinzufügen ...", "Ajouter des tables ...")).clicked() {
-                        if let Some(files) = rfd::FileDialog::new().add_filter("VPX", &["vpx"]).pick_files() {
-                            for f in files {
-                                self.add(f);
-                            }
-                        }
-                    }
-                    if ui.button(self.t("Clear list", "Liste leeren", "Vider la liste")).clicked() {
-                        self.tables.clear();
-                    }
-                });
-                ui.label(self.t("(or drop .vpx files here)", "(oder .vpx-Dateien hierher ziehen)", "(ou déposer des fichiers .vpx ici)"));
-            });
-            let mut remove = None;
-            egui::ScrollArea::vertical().id_salt("tables").max_height(110.0).auto_shrink([false, true]).show(ui, |ui| {
-                if self.tables.is_empty() {
-                    ui.weak(self.t("No tables selected", "Keine Tische ausgewählt", "Aucune table sélectionnée"));
-                }
-                for (i, t) in self.tables.iter().enumerate() {
-                    ui.horizontal(|ui| {
-                        if ui.add_enabled(!self.running, egui::Button::new("x").small()).clicked() {
-                            remove = Some(i);
-                        }
-                        ui.label(file_label(t));
-                    });
-                }
-            });
-            if let Some(i) = remove {
-                self.tables.remove(i);
+            match self.tab {
+                Tab::Tables => self.tables_tab(ui),
+                Tab::Analyse => self.analyse_tab(ui),
+                Tab::Optimize => self.optimize_tab(ui),
             }
-            ui.separator();
-
-            // Options
-            ui.add_enabled_ui(!self.running, |ui| {
-                let (analyse, backup, no_sounds, no_images, mono, force, nofix, ball, verbose) = (
-                    self.t("Analysis only (write nothing)", "Nur analysieren (nichts schreiben)", "Analyse seule (ne rien écrire)").to_string(),
-                    self.t("Keep the original as '(old).vpx', optimized table gets the original name", "Original als '(old).vpx' behalten, optimierter Tisch bekommt den Originalnamen", "Garder l'original en '(old).vpx', la table optimisée prend son nom").to_string(),
-                    self.t("Leave sounds alone", "Sounds nicht anfassen", "Ne pas toucher aux sons").to_string(),
-                    self.t("Leave images alone", "Bilder nicht anfassen", "Ne pas toucher aux images").to_string(),
-                    self.t("Sounds: only fix the mono error", "Sounds: nur den Mono-Fehler beheben", "Sons : corriger seulement l'erreur mono").to_string(),
-                    self.t("Convert images even if not smaller", "Bilder auch umwandeln, wenn nicht kleiner", "Convertir les images même si plus grandes").to_string(),
-                    self.t("No fixes of the table and its parts", "Keine Korrekturen an Tisch und Objekten", "Pas de corrections de la table et des objets").to_string(),
-                    self.t("Also turn off the ball's spherical mapping (changes its look)", "Auch 'spherical mapping' der Kugel abschalten (ändert das Aussehen)", "Désactiver aussi le 'spherical mapping' de la bille (change l'aspect)").to_string(),
-                    self.t("Verbose output (notes and every conversion)", "Ausführliche Ausgabe (Hinweise und jede Umwandlung)", "Sortie détaillée (remarques et chaque conversion)").to_string(),
-                );
-                ui.checkbox(&mut self.analyse, analyse);
-                ui.add_enabled(!self.analyse, egui::Checkbox::new(&mut self.backup, backup));
-                ui.checkbox(&mut self.no_sounds, no_sounds);
-                ui.checkbox(&mut self.no_images, no_images);
-                ui.checkbox(&mut self.mono_only, mono);
-                ui.checkbox(&mut self.force_images, force);
-                ui.checkbox(&mut self.no_table_fixes, nofix);
-                ui.checkbox(&mut self.ball_mapping, ball);
-                ui.checkbox(&mut self.verbose, verbose);
-            });
-            ui.separator();
-
-            // Run
-            ui.horizontal(|ui| {
-                if self.running {
-                    if ui.button(self.t("Stop", "Abbrechen", "Arrêter")).clicked() {
-                        self.stop.store(true, Ordering::Relaxed);
-                    }
-                    ui.spinner();
-                    ui.label(format!("{} {}/{}  {}", self.t("Table", "Tisch", "Table"), self.table_no.0, self.table_no.1, self.progress));
-                } else {
-                    let label = if self.analyse { self.t("Analyse", "Analysieren", "Analyser") } else { self.t("Optimize", "Optimieren", "Optimiser") };
-                    if ui.add_enabled(!self.tables.is_empty(), egui::Button::new(label)).clicked() {
-                        self.start();
-                    }
-                    if !self.log.is_empty() && ui.button(self.t("Copy output", "Ausgabe kopieren", "Copier la sortie")).clicked() {
-                        ctx.copy_text(self.log.clone());
-                    }
-                }
-            });
-
-            // Output
-            egui::ScrollArea::both().id_salt("log").stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
-                ui.add(egui::Label::new(egui::RichText::new(&self.log).monospace()).wrap_mode(egui::TextWrapMode::Extend));
-            });
         });
+        self.save_config();
     }
-}
-
-fn file_label(p: &Path) -> String {
-    p.display().to_string()
 }
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([900.0, 700.0]).with_min_inner_size([600.0, 400.0]).with_drag_and_drop(true),
+        viewport: egui::ViewportBuilder::default().with_inner_size([1000.0, 720.0]).with_min_inner_size([640.0, 420.0]).with_drag_and_drop(true),
         ..Default::default()
     };
     eframe::run_native("VPX Optimizer", options, Box::new(|_cc| Ok(Box::new(App::new()))))

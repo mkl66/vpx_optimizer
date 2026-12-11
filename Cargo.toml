@@ -1,13 +1,13 @@
 [package]
 name = "vpx_optimizer"
-version = "0.7.0"
+version = "0.9.0"
 edition = "2024"
 license = "GPL-3.0-only"
 
 [features]
 default = []
 # Graphical front end (vpx_optimizer_gui)
-gui = ["dep:eframe", "dep:rfd"]
+gui = ["dep:eframe", "dep:rfd", "dep:chrono"]
 
 [[bin]]
 name = "vpx_optimizer"
@@ -21,11 +21,12 @@ required-features = ["gui"]
 [dependencies]
 eframe = { version = "0.38.0", optional = true }
 rfd = { version = "0.18.0", optional = true }
-anstream = "1"
-anstyle = "1.0.14"
+chrono = { version = "0.4", optional = true, default-features = false, features = ["clock", "std"] }
+anstream = "1.0.1"
+anstyle = "1.0.15"
 anyhow = "1.0.105"
-cfb = "0.16.0"
-clap = { version = "4.6.9", features = ["derive"] }
+cfb = "0.17.0"
+clap = { version = "4.6.10", features = ["derive"] }
 exr = "1.74.3"
 half = "2.7.1"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "bmp", "tga", "gif", "tiff", "ico", "webp", "dds", "pnm", "qoi", "hdr", "exr"] }
@@ -33,7 +34,7 @@ ogg = "0.9.2"
 opus = "0.4.0"
 psd = "0.3.5"
 rayon = "1.12.0"
-rubato = "5.1.0"
+rubato = "5.1.1"
 symphonia = { version = "0.6.1", default-features = false, features = ["wav", "pcm", "adpcm", "mp3", "ogg", "vorbis", "flac", "id3v1", "id3v2"] }
 uuid = "1"
 webp = "0.3.1"
@@ -42,3 +43,7 @@ webp = "0.3.1"
 lto = "fat"
 codegen-units = 1
 panic = "abort"
+
+[[example]]
+name = "batch_test"
+required-features = ["gui"]

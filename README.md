@@ -115,3 +115,14 @@ Comparing two tables stream by stream: `cargo run --release --example compare --
 `vpx_optimizer_gui` (build with `cargo build --release --features gui`, or take it from the release) picks tables
 (button or drag and drop), the options and the language, runs `vpx_optimizer` for every table and shows its output.
 It looks for `vpx_optimizer` next to itself, then in PATH.
+
+The GUI has three tabs, the first two replace the PowerShell scripts `VPX-Ersparnis.ps1` and `VPX-Optimieren.ps1`:
+
+- **Analysis:** analyses all tables of a folder (optionally with subfolders) and keeps the result in `analyze.csv` in
+  that folder (same format as the script, saved after every table; unchanged tables are skipped on the next run). The
+  results are shown in a scrollable list, sorted by the bytes saved, largest first.
+- **Optimization:** optimizes the tables of a folder whose saving in `analyze.csv` is above a threshold (MB), with
+  optional backup (`(old).vpx`) and overwriting of existing `(optimized).vpx` files.
+- **Single tables:** the options of the command line program for chosen files.
+
+The last folders, the threshold, the options and the language are remembered (`gui.ini` in the user's configuration folder).
