@@ -1,0 +1,761 @@
+//! VPX Optimizer: lists the findings of Visual Pinball X's table audit for a table, and fixes the
+//! sound and image ones by re-encoding the table's assets, the same way VPX's own audit fixes do:
+//! - stereo playfield sounds are downmixed to mono Ogg Opus (error in VPX),
+//! - lossless / high bitrate sounds are re-encoded to Ogg Opus (info in VPX),
+//! - images not stored as WebP (EXR for HDR) are re-encoded (info in VPX).
+//! It also applies the fixes VPX's audit offers for the table and its parts (glass height, translucency
+//! of opaque primitives, negative light intensity, invalid frictions, missing backdrop images, missing
+//! PinMAMETimer / PulseTimer, optionally the ball mapping) and updates the table's integrity hash.
+
+#[macro_use]
+mod lang;
+mod audit;
+mod mac;
+mod sound;
+mod texture;
+mod vpx;
+
+/// Colors of the output (anstream drops them when the output is not a terminal or NO_COLOR is set)
+mod color {
+    use anstyle::{AnsiColor, Style};
+    pub const HEADING: Style = AnsiColor::BrightCyan.on_default().bold();
+    pub const ERROR: Style = AnsiColor::BrightRed.on_default();
+    pub const ERROR_TAG: Style = AnsiColor::BrightRed.on_default().bold();
+    pub const WARNING: Style = AnsiColor::Yellow.on_default();
+    pub const WARNING_TAG: Style = AnsiColor::BrightYellow.on_default().bold();
+    pub const DIM: Style = AnsiColor::BrightBlack.on_default();
+    pub const GOOD: Style = AnsiColor::BrightGreen.on_default();
+    pub const GOOD_BOLD: Style = AnsiColor::BrightGreen.on_default().bold();
+    pub const NOTE: Style = AnsiColor::BrightCyan.on_default();
+    pub const NAME: Style = AnsiColor::BrightWhite.on_default().bold();
+    pub const BOLD: Style = Style::new().bold();
+
+    pub fn paint(style: Style, text: impl std::fmt::Display) -> String {
+        format!("{style}{text}{style:#}")
+    }
+
+    /// A count, colored only when it is not 0
+    pub fn painted_count(style: Style, n: usize) -> String {
+        if n == 0 { n.to_string() } else { paint(style, n) }
+    }
+}
+
+/// An audit line as VPX writes it, colored by severity
+fn colored(item: &Item) -> String {
+    match item.severity {
+        Severity::Error => format!("{} {}", paint(color::ERROR_TAG, ". Error:"), paint(color::ERROR, &item.text)),
+        Severity::Warning => format!("{} {}", paint(color::WARNING_TAG, ". Warning:"), paint(color::WARNING, &item.text)),
+        Severity::Info => paint(color::DIM, item.format()),
+    }
+}
+
+use anstream::{eprint, println};
+use anyhow::{Context, Result, bail};
+use color::{paint, painted_count};
+use audit::{Item, Severity};
+use clap::{CommandFactory, FromArgMatches};
+use rayon::prelude::*;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+#[derive(clap::Parser)]
+#[command(
+    version,
+    about = "Checks a Visual Pinball X table (.vpx) like VPX's table audit and fixes what VPX's audit can fix",
+    after_help = "Without -a, '<name> (optimized).vpx' is written next to the table; the table itself is not changed.\nWith -b the table is renamed to '<name> (old).vpx' and the optimized table gets its name."
+)]
+struct Args {
+    /// The table to optimize (.vpx)
+    table: PathBuf,
+    /// Analysis only: show the findings and sizes, write nothing
+    #[arg(short = 'a', long = "analyse")]
+    analyse: bool,
+    /// Output file (default: '<name> (optimized).vpx' next to the table)
+    #[arg(short, long)]
+    output: Option<PathBuf>,
+    /// Keep the original as '<name> (old).vpx' and give the optimized table the original name
+    #[arg(short = 'b', long, conflicts_with_all = ["output", "analyse"])]
+    backup: bool,
+    /// Leave the sounds alone
+    #[arg(long)]
+    no_sounds: bool,
+    /// Leave the images alone
+    #[arg(long)]
+    no_images: bool,
+    /// Sounds: only fix the mono error (no space saving conversion to Ogg Opus)
+    #[arg(long)]
+    mono_only: bool,
+    /// Convert images even when the file does not get smaller
+    #[arg(long)]
+    force_images: bool,
+    /// Do not apply VPX's own fixes to the table and its parts (only sounds and images)
+    #[arg(long)]
+    no_table_fixes: bool,
+    /// Also turn off the legacy 'spherical mapping' of the ball (changes how the ball looks)
+    #[arg(long)]
+    ball_mapping: bool,
+    /// Output without colors
+    #[arg(long)]
+    no_color: bool,
+    /// Only recompute the checksum (GameStg/MAC) and compare it with the stored one
+    #[arg(long, hide = true)]
+    check_mac: bool,
+    /// Also list the notes (info) of the audit and every conversion
+    #[arg(short, long)]
+    verbose: bool,
+    /// German output (Ausgabe auf Deutsch)
+    #[arg(short = 'g', long, conflicts_with = "french")]
+    german: bool,
+    /// French output (sortie en français)
+    #[arg(short = 'f', long)]
+    french: bool,
+}
+
+/// The command line parser, with German help texts when German is requested
+fn command() -> clap::Command {
+    let cmd = Args::command();
+    match lang::requested() {
+        lang::Lang::English => cmd,
+        lang::Lang::German => german_help(cmd),
+        lang::Lang::French => french_help(cmd),
+    }
+}
+
+fn german_help(cmd: clap::Command) -> clap::Command {
+    let help = [
+        ("table", "Der zu optimierende Tisch (.vpx)"),
+        ("analyse", "Nur analysieren: Meldungen und Größen ausgeben, nichts schreiben"),
+        ("output", "Ausgabe-Datei (Standard: '<Name> (optimized).vpx' neben dem Tisch)"),
+        ("backup", "Das Original in '<Name> (old).vpx' umbenennen und dem optimierten Tisch den Originalnamen geben"),
+        ("no_sounds", "Sounds nicht anfassen"),
+        ("no_images", "Bilder nicht anfassen"),
+        ("mono_only", "Bei Sounds nur den Mono-Fehler beheben (keine Platzspar-Umwandlung nach Ogg Opus)"),
+        ("force_images", "Bilder auch dann umwandeln, wenn die Datei dadurch nicht kleiner wird"),
+        ("no_table_fixes", "Die VPX-eigenen Korrekturen an Tisch und Objekten nicht anwenden (nur Sounds und Bilder)"),
+        ("ball_mapping", "Auch die veraltete 'spherical mapping' der Kugel abschalten (ändert das Aussehen der Kugel)"),
+        ("no_color", "Ausgabe ohne Farben"),
+        ("verbose", "Auch die Hinweise (Info) des Audits und jede Umwandlung einzeln auflisten"),
+        ("german", "Ausgabe auf Deutsch"),
+        ("french", "Ausgabe auf Französisch"),
+    ];
+    let mut cmd = cmd
+        .about("Prüft einen Visual Pinball X Tisch (.vpx) wie das Audit von VPX und behebt, was das VPX-Audit beheben kann")
+        .after_help("Ohne -a wird '<Name> (optimized).vpx' neben den Tisch geschrieben; der Tisch selbst bleibt unverändert.\nMit -b wird der Tisch in '<Name> (old).vpx' umbenannt und der optimierte Tisch bekommt seinen Namen.")
+        .help_template("{about-with-newline}\nAufruf: {usage}\n\nArgumente:\n{positionals}\n\nOptionen:\n{options}{after-help}")
+        .override_usage("vpx_optimizer.exe [OPTIONEN] <TISCH>");
+    for (id, text) in help {
+        cmd = cmd.mut_arg(id, |a| a.help(text));
+    }
+    cmd = cmd.mut_arg("table", |a| a.value_name("TISCH")).mut_arg("output", |a| a.value_name("DATEI"));
+    cmd.build();
+    cmd.mut_arg("help", |a| a.help("Hilfe anzeigen")).mut_arg("version", |a| a.help("Version anzeigen"))
+}
+
+fn french_help(cmd: clap::Command) -> clap::Command {
+    let help = [
+        ("table", "La table à optimiser (.vpx)"),
+        ("analyse", "Analyse seule : afficher les messages et les tailles, ne rien écrire"),
+        ("output", "Fichier de sortie (par défaut : '<nom> (optimized).vpx' à côté de la table)"),
+        ("backup", "Renommer l'original en '<nom> (old).vpx' et donner le nom d'origine à la table optimisée"),
+        ("no_sounds", "Ne pas toucher aux sons"),
+        ("no_images", "Ne pas toucher aux images"),
+        ("mono_only", "Sons : corriger seulement l'erreur mono (pas de conversion en Ogg Opus pour gagner de la place)"),
+        ("force_images", "Convertir les images même si le fichier ne devient pas plus petit"),
+        ("no_table_fixes", "Ne pas appliquer les corrections propres à VPX sur la table et les objets (seulement sons et images)"),
+        ("ball_mapping", "Désactiver aussi l'ancien 'spherical mapping' de la bille (change l'aspect de la bille)"),
+        ("no_color", "Sortie sans couleurs"),
+        ("verbose", "Lister aussi les remarques (info) de l'audit et chaque conversion"),
+        ("german", "Sortie en allemand"),
+        ("french", "Sortie en français"),
+    ];
+    let mut cmd = cmd
+        .about("Vérifie une table Visual Pinball X (.vpx) comme l'audit de VPX et corrige ce que l'audit de VPX sait corriger")
+        .after_help("Sans -a, '<nom> (optimized).vpx' est écrit à côté de la table ; la table elle-même n'est pas modifiée.\nAvec -b, la table est renommée en '<nom> (old).vpx' et la table optimisée prend son nom.")
+        .help_template("{about-with-newline}\nUtilisation : {usage}\n\nArguments :\n{positionals}\n\nOptions :\n{options}{after-help}")
+        .override_usage("vpx_optimizer.exe [OPTIONS] <TABLE>");
+    for (id, text) in help {
+        cmd = cmd.mut_arg(id, |a| a.help(text));
+    }
+    cmd = cmd.mut_arg("output", |a| a.value_name("FICHIER"));
+    cmd.build();
+    cmd.mut_arg("help", |a| a.help("Afficher l'aide")).mut_arg("version", |a| a.help("Afficher la version"))
+}
+
+/// What happened to one sound or image
+struct AssetResult {
+    name: String,
+    /// The audit findings for this asset
+    findings: Vec<Item>,
+    /// Size of the sound / image file before and after the optimization
+    before: usize,
+    after: usize,
+    /// The new stream, when the asset is converted
+    replacement: Option<Vec<u8>>,
+    /// What was done, or why nothing was done
+    note: String,
+}
+
+impl AssetResult {
+    fn fine(name: String, size: usize) -> Self {
+        Self { name, findings: Vec::new(), before: size, after: size, replacement: None, note: String::new() }
+    }
+}
+
+fn mb(n: usize) -> String {
+    if n >= 1 << 20 { format!("{:.1} MB", n as f64 / (1 << 20) as f64) } else { format!("{:.0} KB", n as f64 / 1024.0) }
+}
+
+fn process_sound(stream: &[u8], version: i32, args: &Args) -> AssetResult {
+    let s = match sound::SoundStream::parse(stream, version) {
+        Ok(s) => s,
+        Err(e) => {
+            let mut r = AssetResult::fine("?".into(), 0);
+            r.findings.push(Item::new(Severity::Error, format!("sound stream could not be read: {e}")));
+            r.note = tr!("not readable", "nicht lesbar", "illisible");
+            return r;
+        }
+    };
+    let name = s.display_name();
+    let mut r = AssetResult::fine(name.clone(), s.data.len());
+    if args.no_sounds {
+        return r;
+    }
+    let pcm = match sound::decode(&s.data) {
+        Ok(p) => p,
+        Err(e) => {
+            r.findings.push(Item::new(Severity::Error, format!("sound '{name}' could not be decoded (invalid or unsupported file)")));
+            r.note = tr!("cannot be decoded: {e}", "nicht dekodierbar: {e}", "impossible à décoder : {e}");
+            return r;
+        }
+    };
+    let Some(plan) = sound::plan(&s, &pcm) else { return r };
+    if plan.kind == sound::FixKind::Mono {
+        r.findings.push(Item::new(Severity::Error, format!("sound '{name}' is used for playfield physical sound but has multiple channels (not mono).")));
+    }
+    if plan.compact {
+        let how = if plan.codec == sound::Codec::Lossless { "much more compact" } else { "more compact at this quality" };
+        r.findings.push(Item::new(Severity::Info, format!("sound '{name}' is not stored in the 'Ogg Opus' format, which is {how}")));
+    }
+    if plan.kind == sound::FixKind::Compact && args.mono_only {
+        r.note = tr!("--mono-only: not converted", "--mono-only: nicht umgewandelt", "--mono-only : non converti");
+        return r;
+    }
+    let opus = match sound::encode_ogg_opus(&pcm, plan.channels, plan.bitrate) {
+        Ok(o) => o,
+        Err(e) => {
+            r.note = tr!("Opus encoding failed: {e}", "Opus-Kodierung fehlgeschlagen: {e}", "échec de l'encodage Opus : {e}");
+            return r;
+        }
+    };
+    if plan.kind == sound::FixKind::Compact && opus.len() >= s.data.len() {
+        r.note = tr!("Ogg Opus would not be smaller ({} instead of {})", "Ogg Opus wäre nicht kleiner ({} statt {})", "Ogg Opus ne serait pas plus petit ({} au lieu de {})", mb(opus.len()), mb(s.data.len()));
+        return r;
+    }
+    let what = match plan.kind {
+        sound::FixKind::Mono => tr!("{} channels -> mono", "{} Kanäle -> Mono", "{} canaux -> mono", plan.source_channels),
+        sound::FixKind::Compact => format!("{:?} -> Ogg Opus", plan.codec),
+    };
+    let src_rate = if plan.source_bitrate > 0 { tr!(", source {} kbit/s", ", Quelle {} kbit/s", ", source {} kbit/s", plan.source_bitrate / 1000) } else { String::new() };
+    r.note = format!("{what}, {} Hz, {} kbit/s{src_rate}", plan.source_rate, plan.bitrate / 1000);
+    r.after = opus.len();
+    r.replacement = Some(s.serialize_with(&opus));
+    r
+}
+
+fn process_image(stream: &[u8], args: &Args, flexdmd: &audit::FlexDmdImages) -> AssetResult {
+    let img = match texture::ImageStream::parse(stream) {
+        Ok(i) => i,
+        Err(e) => {
+            let mut r = AssetResult::fine("?".into(), 0);
+            r.findings.push(Item::new(Severity::Error, format!("image stream could not be read: {e}")));
+            r.note = tr!("not readable", "nicht lesbar", "illisible");
+            return r;
+        }
+    };
+    let name = String::from_utf8_lossy(&img.name()).into_owned();
+    let Some(data) = img.file_data() else { return AssetResult::fine(name, 0) };
+    let mut r = AssetResult::fine(name.clone(), data.len());
+    if img.is_linked() || img.is_legacy_bits() {
+        return r; // Linked images are not audited, legacy BITS images become WebP when VPX loads them
+    }
+    let path = img.path();
+    let hdr = texture::is_hdr(&path, data);
+    let path_text = String::from_utf8_lossy(&path).to_lowercase();
+    if !hdr && texture::is_webp(data) && flexdmd.surely_contains(&name) {
+        // FlexDMD loads it from the table file but cannot read WebP: back to PNG
+        r.findings.push(Item::new(
+            Severity::Warning,
+            format!("Image '{name}' is loaded by FlexDMD, which cannot read its 'WebP' format, so the DMD fails (check of VPX Optimizer)"),
+        ));
+        if args.no_images {
+            return r;
+        }
+        match texture::encode_png(data) {
+            Ok(png) => {
+                r.note = tr!("WebP -> PNG (FlexDMD cannot read WebP)", "WebP -> PNG (FlexDMD kann kein WebP lesen)", "WebP -> PNG (FlexDMD ne sait pas lire le WebP)");
+                r.after = png.len();
+                let new_path = sound::replace_extension(&path, &img.name(), ".png");
+                r.replacement = Some(img.serialize_with(png, &new_path));
+            }
+            Err(e) => r.note = e.to_string(),
+        }
+        return r;
+    }
+    if path_text.ends_with(if hdr { ".exr" } else { ".webp" }) {
+        return r;
+    }
+    let extension = path_text.rfind('.').map(|p| path_text[p..].to_string()).unwrap_or_default();
+    let target = if hdr { "EXR" } else { "WebP" };
+    r.findings.push(Item::new(
+        Severity::Info,
+        format!(
+            "{} '{name}' is stored in the '{extension}' format instead of '{target}', which is usually more compact",
+            if hdr { "HDR image" } else { "Image" }
+        ),
+    ));
+    if args.no_images {
+        return r;
+    }
+    if flexdmd.contains(&name) {
+        r.note = tr!(
+            "loaded by FlexDMD from the table file (FlexDMD cannot read {target})",
+            "wird von FlexDMD aus der Tischdatei geladen (FlexDMD kann kein {target} lesen)",
+            "chargée par FlexDMD depuis le fichier de la table (FlexDMD ne sait pas lire le {target})"
+        );
+        return r;
+    }
+    let encoded = if hdr {
+        texture::encode_exr(data).map(|e| (e, "HDR -> EXR".to_string(), ".exr"))
+    } else {
+        texture::encode_webp(data).map(|e| {
+            let note = match e.lossy_quality {
+                Some(q) => tr!("JPEG -> WebP lossy, quality {q}", "JPEG -> WebP verlustbehaftet, Qualität {q}", "JPEG -> WebP avec perte, qualité {q}"),
+                None => tr!("-> WebP lossless", "-> WebP verlustfrei", "-> WebP sans perte"),
+            };
+            (e.data, note, ".webp")
+        })
+    };
+    let (encoded, note, ext) = match encoded {
+        Ok(e) => e,
+        Err(e) => {
+            r.note = tr!("{e} ['{}', header {:02X?}]", "{e} ['{}', Kopf {:02X?}]", "{e} ['{}', en-tête {:02X?}]", String::from_utf8_lossy(&path), &data[..data.len().min(12)]);
+            return r;
+        }
+    };
+    if encoded.len() >= data.len() && !args.force_images {
+        r.note = tr!("{target} would not be smaller ({} instead of {})", "{target} wäre nicht kleiner ({} statt {})", "{target} ne serait pas plus petit ({} au lieu de {})", mb(encoded.len()), mb(data.len()));
+        return r;
+    }
+    r.note = note;
+    r.after = encoded.len();
+    let new_path = sound::replace_extension(&path, &img.name(), ext);
+    r.replacement = Some(img.serialize_with(encoded, &new_path));
+    r
+}
+
+/// '<name> (old).vpx', the name of the original with -b
+fn old_name(input: &Path) -> PathBuf {
+    let stem = input.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    input.with_file_name(format!("{stem} (old).vpx"))
+}
+
+/// Where -b writes the optimized table before the names are swapped
+fn temporary_output(input: &Path) -> PathBuf {
+    let name = input.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    input.with_file_name(format!("{name}.optimizing"))
+}
+
+/// -b: the table becomes '<name> (old).vpx', the optimized one takes its name
+fn swap_names(table: &Path, old: &Path, optimized: &Path) -> Result<()> {
+    if old.exists() {
+        bail!(tr!(
+            "'{}' already exists, the optimized table stays in '{}'",
+            "'{}' gibt es schon, der optimierte Tisch bleibt in '{}'",
+            "'{}' existe déjà, la table optimisée reste dans '{}'",
+            old.display(),
+            optimized.display()
+        ));
+    }
+    std::fs::rename(table, old).with_context(|| {
+        tr!(
+            "'{}' cannot be renamed, the optimized table stays in '{}'",
+            "'{}' kann nicht umbenannt werden, der optimierte Tisch bleibt in '{}'",
+            "impossible de renommer '{}', la table optimisée reste dans '{}'",
+            table.display(),
+            optimized.display()
+        )
+    })?;
+    if let Err(e) = std::fs::rename(optimized, table) {
+        // Put the original back
+        let _ = std::fs::rename(old, table);
+        return Err(e).with_context(|| tr!("'{}' cannot be renamed", "'{}' kann nicht umbenannt werden", "impossible de renommer '{}'", optimized.display()));
+    }
+    Ok(())
+}
+
+fn default_output(input: &Path) -> PathBuf {
+    let stem = input.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    input.with_file_name(format!("{stem} (optimized).vpx"))
+}
+
+/// The '/GameStg/<prefix>N' streams, in table order (N ascending)
+fn numbered<'a>(file: &'a vpx::VpxFile, prefix: &str) -> Vec<(&'a PathBuf, &'a [u8])> {
+    let mut v: Vec<(usize, &PathBuf, &[u8])> = file
+        .streams
+        .iter()
+        .filter(|(p, _)| p.parent() == Some(Path::new("/GameStg")))
+        .filter_map(|(p, d)| {
+            let n = p.file_name()?.to_str()?.strip_prefix(prefix)?;
+            let index: usize = n.bytes().all(|c| c.is_ascii_digit()).then(|| n.parse().ok()).flatten()?;
+            Some((index, p, d.as_slice()))
+        })
+        .collect();
+    v.sort_by_key(|(n, _, _)| *n);
+    v.into_iter().map(|(_, p, d)| (p, d)).collect()
+}
+
+/// The streams changed and added by the table fixes
+#[derive(Default)]
+struct TableFixes {
+    replacements: HashMap<PathBuf, Vec<u8>>,
+    added: Vec<(PathBuf, Vec<u8>)>,
+    applied: bool,
+}
+
+const GAME_DATA: &str = "/GameStg/GameData";
+const MAC: &str = "/GameStg/MAC";
+
+/// Applies the fixes of the audit items to the table streams. The table's integrity hash covers the
+/// GameData stream, so it is recomputed; this is only done when the stored hash can be reproduced
+fn table_fixes<'a>(file: &vpx::VpxFile, items: impl Iterator<Item = &'a Item>) -> Result<TableFixes, String> {
+    let changes: Vec<&audit::Change> = items.flat_map(|i| &i.fix).collect();
+    if changes.is_empty() {
+        return Ok(TableFixes::default());
+    }
+    let original_game_data = file.stream(GAME_DATA).ok_or_else(|| tr!("no GameData stream", "kein GameData-Stream", "pas de flux GameData"))?;
+    let stored_mac = file.stream(MAC).ok_or_else(|| tr!("no checksum (GameStg/MAC) in the table", "keine Prüfsumme (GameStg/MAC) im Tisch", "pas de somme de contrôle (GameStg/MAC) dans la table"))?;
+    match mac::compute(file, original_game_data) {
+        Some(mac) if mac.as_slice() == stored_mac => {}
+        Some(_) => return Err(tr!("the table's checksum cannot be reproduced", "die Prüfsumme des Tischs lässt sich nicht nachvollziehen", "la somme de contrôle de la table ne peut pas être reproduite")),
+        None => return Err(tr!("table format too old for the checksum computation (before VPX 10)", "Tischformat zu alt für die Prüfsummen-Berechnung (vor VPX 10)", "format de table trop ancien pour le calcul de la somme de contrôle (avant VPX 10)")),
+    }
+
+    let mut streams: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut patches: Vec<(&str, usize, usize, &[u8])> = Vec::new();
+    let mut timers: Vec<&str> = Vec::new();
+    for c in changes {
+        match c {
+            audit::Change::Patch { stream, offset, len, bytes } => patches.push((stream, *offset, *len, bytes)),
+            audit::Change::CreateTimer(name) => {
+                if !timers.contains(&name.as_str()) {
+                    timers.push(name)
+                }
+            }
+        }
+    }
+    // Last offset first, so that a change of length does not move the following ones
+    patches.sort_by(|a, b| a.0.cmp(b.0).then(b.1.cmp(&a.1)));
+    patches.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+    for (stream, offset, len, bytes) in patches {
+        let data = streams.entry(stream.to_string()).or_insert_with(|| file.stream(stream).unwrap_or_default().to_vec());
+        if offset + len > data.len() {
+            return Err(tr!("invalid position in {stream}", "ungültige Position in {stream}", "position invalide dans {stream}"));
+        }
+        data.splice(offset..offset + len, bytes.iter().copied());
+    }
+
+    let mut added = Vec::new();
+    if !timers.is_empty() {
+        let first = numbered(file, "GameItem").len();
+        let game_data = streams.entry(GAME_DATA.to_string()).or_insert_with(|| original_game_data.to_vec());
+        let (at, count) = audit::part_count(game_data).ok_or_else(|| tr!("part count (SEDT) missing", "Objektanzahl (SEDT) fehlt", "nombre d'objets (SEDT) manquant"))?;
+        if count as usize != first {
+            return Err(tr!("part count does not match the part streams", "Objektanzahl passt nicht zu den Objekt-Streams", "le nombre d'objets ne correspond pas aux flux d'objets"));
+        }
+        game_data[at..at + 4].copy_from_slice(&(count + timers.len() as i32).to_le_bytes());
+        for (i, name) in timers.iter().enumerate() {
+            added.push((PathBuf::from(format!("/GameStg/GameItem{}", first + i)), audit::timer_stream(name)));
+        }
+    }
+
+    let mut replacements: HashMap<PathBuf, Vec<u8>> = streams.into_iter().map(|(p, d)| (PathBuf::from(p), d)).collect();
+    if let Some(game_data) = replacements.get(Path::new(GAME_DATA)) {
+        let mac = mac::compute(file, game_data).ok_or_else(|| tr!("checksum of the fixed data cannot be computed", "Prüfsumme der korrigierten Daten nicht berechenbar", "impossible de calculer la somme de contrôle des données corrigées"))?;
+        replacements.insert(PathBuf::from(MAC), mac.to_vec());
+    }
+    Ok(TableFixes { replacements, added, applied: true })
+}
+
+fn percent(before: usize, after: usize) -> String {
+    if before == 0 {
+        return String::new();
+    }
+    let change = (after as f64 / before as f64 - 1.0) * 100.0;
+    let text = format!(" ({change:+.0} %)");
+    if change < -0.5 {
+        paint(color::GOOD, text)
+    } else if change > 0.5 {
+        paint(color::WARNING, text)
+    } else {
+        text
+    }
+}
+
+fn main() -> Result<()> {
+    lang::set(lang::requested());
+    let args = Args::from_arg_matches(&command().get_matches()).unwrap_or_else(|e| e.exit());
+    lang::set(if args.german {
+        lang::Lang::German
+    } else if args.french {
+        lang::Lang::French
+    } else {
+        lang::Lang::English
+    });
+    if args.no_color {
+        anstream::ColorChoice::Never.write_global();
+    }
+    // With -b the optimized table is first written next to the table, then the names are swapped
+    let old = old_name(&args.table);
+    if args.backup && old.exists() {
+        bail!(tr!("'{}' already exists", "'{}' gibt es schon", "'{}' existe déjà", old.display()));
+    }
+    let output = match (&args.output, args.backup) {
+        (Some(o), _) => o.clone(),
+        (None, true) => temporary_output(&args.table),
+        (None, false) => default_output(&args.table),
+    };
+    if !args.analyse && std::path::absolute(&output)? == std::path::absolute(&args.table)? {
+        bail!(tr!("The output must not be the table itself", "Die Ausgabe darf nicht der Tisch selbst sein", "La sortie ne doit pas être la table elle-même"));
+    }
+
+    println!("{} {} ...", paint(color::DIM, tr!("Reading", "Lese", "Lecture de")), paint(color::NAME, args.table.display()));
+    let file = vpx::VpxFile::read(&args.table)?;
+    let version = file.file_version();
+    let sounds = numbered(&file, "Sound");
+    let images = numbered(&file, "Image");
+    if args.check_mac {
+        let computed = file.stream(GAME_DATA).and_then(|gd| mac::compute(&file, gd));
+        let hex = |b: &[u8]| b.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        println!("{} {}", tr!("stored:  ", "gespeichert:", "enregistrée :"), file.stream(MAC).map(hex).unwrap_or_default());
+        println!("{} {}", tr!("computed:", "berechnet:  ", "calculée :   "), computed.map(|m| hex(&m)).unwrap_or_default());
+        return Ok(());
+    }
+    println!("{}", paint(color::DIM, tr!("File format {}.{:02}, {} sounds, {} images", "Dateiformat {}.{:02}, {} Sounds, {} Bilder", "Format de fichier {}.{:02}, {} sons, {} images", version / 100, version % 100, sounds.len(), images.len())));
+
+    let (head, tail) = audit::run(&file, version, &audit::Options { ball_mapping: args.ball_mapping });
+    let table_fixes = if args.no_table_fixes { Ok(TableFixes::default()) } else { table_fixes(&file, head.iter().chain(&tail)) };
+    let (table_fixes, table_fix_problem) = match table_fixes {
+        Ok(f) => (f, None),
+        Err(why) => (TableFixes::default(), Some(why)),
+    };
+
+    let flexdmd = audit::FlexDmdImages::read(&file);
+    let total = sounds.len() + images.len();
+    let done = AtomicUsize::new(0);
+    let tick = || {
+        let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+        if n % 25 == 0 || n == total {
+            eprint!("\r{}", paint(color::DIM, tr!("Analysing sounds and images {n}/{total} ...", "Analysiere Sounds und Bilder {n}/{total} ...", "Analyse des sons et des images {n}/{total} ...")));
+        }
+    };
+    let sound_results: Vec<_> = sounds
+        .par_iter()
+        .map(|(p, d)| {
+            let r = process_sound(d, version, &args);
+            tick();
+            ((*p).clone(), r)
+        })
+        .collect();
+    let image_results: Vec<_> = images
+        .par_iter()
+        .map(|(p, d)| {
+            let r = process_image(d, &args, &flexdmd);
+            tick();
+            ((*p).clone(), r)
+        })
+        .collect();
+    eprint!("\r{:60}\r", "");
+
+    // Findings, in VPX's order: table and parts, sounds, images, backdrops
+    let findings: Vec<&Item> = head
+        .iter()
+        .chain(sound_results.iter().chain(&image_results).flat_map(|(_, r)| &r.findings))
+        .chain(&tail)
+        .collect();
+    let count = |s| findings.iter().filter(|i| i.severity == s).count();
+    let (errors, warnings, infos) = (count(Severity::Error), count(Severity::Warning), count(Severity::Info));
+    println!("\n{}", paint(color::HEADING, tr!("Findings of the table (audit as in VPX):", "Meldungen des Tischs (Audit wie in VPX):", "Messages de la table (audit comme dans VPX) :")));
+    for item in &findings {
+        if item.severity != Severity::Info || args.verbose {
+            println!("{}", colored(item));
+        }
+    }
+    if errors + warnings + infos == 0 {
+        println!("{}", paint(color::GOOD, ". No issue identified."));
+    } else if infos > 0 && !args.verbose {
+        println!("{}", paint(color::DIM, tr!("  ... plus {infos} notes (info), shown with -v", "  ... dazu {infos} Hinweise (Info), mit -v anzeigen", "  ... plus {infos} remarques (info), affichées avec -v")));
+    }
+    let (e, w) = (painted_count(color::ERROR_TAG, errors), painted_count(color::WARNING_TAG, warnings));
+    println!("{} {}", paint(color::BOLD, "=>"), tr!("{e} errors, {w} warnings, {infos} notes", "{e} Fehler, {w} Warnungen, {infos} Hinweise", "{e} erreurs, {w} avertissements, {infos} remarques"));
+
+    // What the optimization does about them
+    let assets = || sound_results.iter().chain(&image_results).map(|(_, r)| r);
+    let table_fixed = |i: &&Item| table_fixes.applied && !i.fix.is_empty();
+    let fixed_items: Vec<&Item> =
+        assets().filter(|r| r.replacement.is_some()).flat_map(|r| &r.findings).chain(head.iter().chain(&tail).filter(table_fixed)).collect();
+    let fixed = |s| fixed_items.iter().filter(|f| f.severity == s).count();
+    let verb = match args.analyse {
+        true => tr!("fixable", "behebbar", "corrigeables"),
+        false => tr!("fixed", "behoben", "corrigés"),
+    };
+    let (fixed_errors, fixed_warnings, fixed_infos) = (fixed(Severity::Error), fixed(Severity::Warning), fixed(Severity::Info));
+    println!(
+        "{}",
+        paint(if fixed_items.is_empty() { color::DIM } else { color::GOOD }, tr!(
+            "   {verb} by the optimization: {fixed_errors} errors, {fixed_warnings} warnings, {fixed_infos} notes",
+            "   davon durch die Optimierung {verb}: {fixed_errors} Fehler, {fixed_warnings} Warnungen, {fixed_infos} Hinweise", "   dont {verb} par l'optimisation : {fixed_errors} erreurs, {fixed_warnings} avertissements, {fixed_infos} remarques"
+        ))
+    );
+    if errors + warnings + infos > fixed_items.len() {
+        let (left_errors, left_warnings) = (errors - fixed_errors, warnings - fixed_warnings);
+        let (e, w, i) = (painted_count(color::ERROR_TAG, left_errors), painted_count(color::WARNING_TAG, left_warnings), infos - fixed_infos);
+        let why = paint(color::DIM, tr!("(script and parts, to be fixed in the VPX editor)", "(Script und Objekte, nur im VPX-Editor zu beheben)", "(script et objets, à corriger dans l'éditeur VPX)"));
+        println!("   {}", tr!("remaining: {e} errors, {w} warnings, {i} notes {why}", "bleiben: {e} Fehler, {w} Warnungen, {i} Hinweise {why}", "restent : {e} erreurs, {w} avertissements, {i} remarques {why}"));
+    }
+    if let Some(why) = &table_fix_problem {
+        println!("   {}", paint(color::ERROR, tr!("Fixes of the table and its parts not applied: {why}", "Korrekturen an Tisch und Objekten nicht angewendet: {why}", "Corrections de la table et des objets non appliquées : {why}")));
+    }
+    let unfixed_ball = head.iter().any(|i| i.text.contains("'spherical mapping'") && i.fix.is_empty());
+    if unfixed_ball && !args.no_table_fixes {
+        println!(
+            "   {}",
+            paint(
+                color::DIM,
+                tr!(
+                    "(the ball's 'spherical mapping' is only changed with --ball-mapping, as it changes how the ball looks)",
+                    "(die Kugel-Darstellung 'spherical mapping' wird nur mit --ball-mapping umgestellt, das ändert das Aussehen der Kugel)", "(le 'spherical mapping' de la bille n'est modifié qu'avec --ball-mapping, car cela change l'aspect de la bille)"
+                )
+            )
+        );
+    }
+    if args.verbose && table_fixes.applied {
+        let fixes: Vec<_> = head.iter().chain(&tail).filter(|i| !i.fix.is_empty()).collect();
+        if !fixes.is_empty() {
+            println!("\n{}", paint(color::HEADING, tr!("Fixes of the table and its parts:", "Korrekturen an Tisch und Objekten:", "Corrections de la table et des objets :")));
+            for i in fixes {
+                println!("  {} {}", paint(color::GOOD_BOLD, "+"), i.text);
+            }
+        }
+    }
+    // The changed script lines, in red
+    let new_script = table_fixes.replacements.get(Path::new(GAME_DATA)).and_then(|gd| audit::script_of(gd));
+    let old_script = file.stream(GAME_DATA).and_then(audit::script_of);
+    if let (Some(old_script), Some(new_script)) = (old_script, new_script) {
+        let (changes, appended) = audit::script_changes(old_script, new_script);
+        if !changes.is_empty() || !appended.is_empty() {
+            let heading = match args.analyse {
+                true => tr!("Script optimizations (applied when writing):", "Script-Optimierungen (werden beim Schreiben angewendet):", "Optimisations du script (appliquées à l'écriture) :"),
+                false => tr!("Script optimizations:", "Script-Optimierungen:", "Optimisations du script :"),
+            };
+            println!("\n{}", paint(color::HEADING, heading));
+            for c in &changes {
+                let label = tr!("line {}", "Zeile {}", "ligne {}", c.line);
+                println!("  {} {}", paint(color::ERROR_TAG, format!("{label:>11}:")), paint(color::DIM, c.before.trim()));
+                println!("  {} {}", paint(color::ERROR_TAG, format!("{:>11} ", "->")), paint(color::ERROR, c.after.trim()));
+            }
+            if !appended.is_empty() {
+                // The names of the appended Subs and Functions
+                let names: Vec<&str> = appended
+                    .iter()
+                    .filter_map(|l| {
+                        let l = l.trim();
+                        let rest = l.strip_prefix("Function ").or_else(|| l.strip_prefix("Sub "))?;
+                        rest.split('(').next()
+                    })
+                    .collect();
+                let text = tr!(
+                    "{} lines appended at the end of the script ({})",
+                    "{} Zeilen am Ende des Scripts angehängt ({})",
+                    "{} lignes ajoutées à la fin du script ({})",
+                    appended.len(),
+                    names.join(", ")
+                );
+                println!("  {} {}", paint(color::ERROR_TAG, format!("{:>11} ", "+")), paint(color::ERROR, text));
+                if args.verbose {
+                    for l in &appended {
+                        println!("  {:>11}  {}", "", paint(color::ERROR, l));
+                    }
+                }
+            }
+        }
+    }
+    let not_converted: Vec<_> = assets().filter(|r| !r.findings.is_empty() && r.replacement.is_none() && !r.note.is_empty()).collect();
+    if !not_converted.is_empty() {
+        println!("\n{}", paint(color::HEADING, tr!("Not converted:", "Nicht umgewandelt:", "Non converti :")));
+        for r in not_converted {
+            println!("  {}: {}", paint(color::WARNING_TAG, &r.name), paint(color::WARNING, &r.note));
+        }
+    }
+    if args.verbose {
+        println!("\n{}", paint(color::HEADING, tr!("Conversions:", "Umwandlungen:", "Conversions :")));
+        for r in assets().filter(|r| r.replacement.is_some()) {
+            println!("  {}: {} ({} -> {})", paint(color::NAME, &r.name), r.note, mb(r.before), paint(color::GOOD, mb(r.after)));
+        }
+    }
+
+    // Sizes
+    let mut replacements = table_fixes.replacements.clone();
+    for (path, r) in sound_results.iter().chain(&image_results) {
+        if let Some(stream) = &r.replacement {
+            replacements.insert(path.clone(), stream.clone());
+        }
+    }
+    let heading = match args.analyse {
+        true => tr!("Sizes before -> after the optimization (computed):", "Größen vorher -> nach der Optimierung (berechnet):", "Tailles avant -> après l'optimisation (calculées) :"),
+        false => tr!("Sizes before -> after the optimization:", "Größen vorher -> nach der Optimierung:", "Tailles avant -> après l'optimisation :"),
+    };
+    println!("\n{}", paint(color::HEADING, heading));
+    for (title, results) in [(tr!("Sounds", "Sounds", "Sons"), &sound_results), (tr!("Images", "Bilder", "Images"), &image_results)] {
+        let before: usize = results.iter().map(|(_, r)| r.before).sum();
+        let after: usize = results.iter().map(|(_, r)| r.after).sum();
+        let converted = results.iter().filter(|(_, r)| r.replacement.is_some()).count();
+        println!(
+            "  {} {:>9} -> {}{}   {}",
+            paint(color::BOLD, format!("{title:11}")),
+            mb(before),
+            paint(if after < before { color::GOOD_BOLD } else { color::BOLD }, format!("{:>9}", mb(after))),
+            percent(before, after),
+            paint(color::DIM, tr!("({converted} of {} converted)", "({converted} von {} umgewandelt)", "({converted} sur {} convertis)", results.len()))
+        );
+    }
+    let file_before = std::fs::metadata(&args.table)?.len() as usize;
+    let added = &table_fixes.added;
+    let file_after = if replacements.is_empty() && added.is_empty() {
+        file_before
+    } else if args.analyse {
+        file.to_bytes(&replacements, added)?.len()
+    } else {
+        file.write(&output, &replacements, added)?
+    };
+    println!(
+        "  {} {:>9} -> {}{}",
+        paint(color::BOLD, format!("{:11}", tr!("VPX file", "VPX-Datei", "Fichier VPX"))),
+        mb(file_before),
+        paint(if file_after < file_before { color::GOOD_BOLD } else { color::BOLD }, format!("{:>9}", mb(file_after))),
+        percent(file_before, file_after)
+    );
+
+    if args.analyse {
+        println!("\n{}", paint(color::NOTE, tr!("Analysis only (-a): nothing written.", "Nur Analyse (-a): nichts geschrieben.", "Analyse seule (-a) : rien n'a été écrit.")));
+    } else if replacements.is_empty() && added.is_empty() {
+        println!("\n{}", paint(color::NOTE, tr!("Nothing to optimize, no file written.", "Nichts zu optimieren, keine Datei geschrieben.", "Rien à optimiser, aucun fichier écrit.")));
+    } else if args.backup {
+        swap_names(&args.table, &old, &output)?;
+        println!("\n{} {}", paint(color::GOOD_BOLD, tr!("Original renamed:", "Original umbenannt:", "Original renommé :")), paint(color::NAME, old.display()));
+        println!("{} {}", paint(color::GOOD_BOLD, tr!("Written:", "Geschrieben:", "Écrit :")), paint(color::NAME, args.table.display()));
+    } else {
+        println!("\n{} {}", paint(color::GOOD_BOLD, tr!("Written:", "Geschrieben:", "Écrit :")), paint(color::NAME, output.display()));
+    }
+    Ok(())
+}

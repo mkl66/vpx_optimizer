@@ -1,0 +1,110 @@
+# VPX Optimizer
+
+[English](README.md)
+
+Behebt die Sound- und Bild-Meldungen des Table-Audits von Visual Pinball X (10.8.1 / 10.9), indem die Assets
+eines `.vpx`-Tisches neu kodiert werden – nach denselben Regeln wie die „Fix“-Funktionen im Audit von VPX selbst
+(`src/core/TableAudit.cpp`):
+
+| VPX-Meldung | Behebung |
+|---|---|
+| `Error: sound 'x' is used for playfield physical sound but has multiple channels (not mono)` | Downmix nach Mono (Lautstärke bleibt erhalten), gespeichert als Ogg Opus |
+| `sound 'x' is not stored in the 'Ogg Opus' format ...` | Neu-Kodierung als Ogg Opus (nur verlustfreie oder hochbitratige Quellen, nur wenn kleiner) |
+| `Image 'x' is stored in the '.png' format instead of 'WebP' ...` | WebP verlustfrei (pixelgenau geprüft); JPEG → WebP verlustbehaftet mit der geschätzten JPEG-Qualität |
+| `HDR image 'x' is stored in the '.hdr' format instead of 'EXR' ...` | EXR (PIZ, Half-Float wenn möglich) |
+
+Bilder, die das Script mit FlexDMD direkt aus der Tischdatei lädt (`"VPX.<Name>"`), bleiben im alten Format, weil
+FlexDMD kein WebP/EXR lesen kann. Setzt das Script den Namen erst zur Laufzeit zusammen (`"VPX." & Name`), bleiben alle
+Bilder, deren Name im Script als Text vorkommt (auch wenn `"VPX."` erst in einer Variablen steht, z. B.
+`FlexPath = "VPX."`). Ist ein solches FlexDMD-Bild bereits als WebP gespeichert (vom Autor oder von einer älteren
+Optimizer-Version), wird es verlustfrei zurück nach PNG gewandelt – sonst bricht das DMD beim Start mit
+„Typenkonflikt: 'AddActor'“ ab.
+
+Dazu die Korrekturen, die das Audit von VPX selbst anbietet:
+
+| VPX-Meldung | Korrektur (wie in VPX) |
+|---|---|
+| `Primitive 'x' uses translucency (lighting from below) while it is fully opaque` | Transluzenz aus (`Disable Lighting Below` = 1); VPX verwirft sie ohnehin, das Bild ändert sich nicht |
+| `Light 'x' has a negative intensity` | Intensität 0 |
+| `... had an invalid friction (...), it was set to 0` | Reibung 0 speichern (Spielfeld, Objekte, Materialien) |
+| `Glass height seems invalid ...` | Glashöhe oben und unten auf 210 (Standard eines neuen Tischs) |
+| `... backdrop image 'x' is not present in the table` | Backdrop-Bild-Verweis leeren |
+| `VPM controller is used but table is missing a Timer object named 'PinMAMETimer'` (und `PulseTimer`) | Timer mit diesem Namen anlegen (aktiv, 100 ms) |
+| `Duplicate declaration of 'x' in script at line n` | die früheren Deklarationen auskommentieren (VBScript verwendet ohnehin die letzte); Zeilennummern bleiben gleich, markiert mit `'DUPLICATE ... (VPX Optimizer)` |
+| `Ball uses legacy 'spherical mapping' ...` | nur mit `--ball-mapping`: abschalten (die Kugel sieht danach anders aus) |
+
+Zusätzlich (eigene Prüfung, nicht im VPX-Audit): Erzeugt das Script bei jeder DMD-Aktualisierung ein neues
+FlexDMD-Bild nur für dessen Bitmap (`FlexDMD.NewImage("", id).Bitmap`, wie im DMD-Code von JP), wird der Tisch mit
+der Zeit immer langsamer. Diese Stellen rufen dann eine angehängte Funktion `VPXOptFlexBitmap(id)` auf, die jedes
+Bitmap nur einmal erzeugt und wiederverwendet; setzt das Script die Bitmaps sonst nirgends, bekommt ein DMD-Bild
+außerdem nur dann ein neues Bitmap, wenn sich das Zeichen geändert hat (`VPXOptFlexSet`). Und ein
+`ExecuteGlobal "Sub " & Name & "..."`, das immer denselben Code erzeugt (`FlashForMs` von JP), kompiliert die Sub nur
+noch beim ersten Mal (sonst Ruckler). Liest das Script die Registry ohne Fehlerbehandlung (`WshShell.RegRead(...)`, z. B. das
+NVRAM-Verzeichnis von Visual PinMAME), bricht der Tisch mit „Ungültige Wurzel in Registrierungsschlüssel“ ab, wenn der
+Schlüssel fehlt (VPinMAME nicht installiert/eingerichtet); diese Aufrufe gehen dann über `VPXOptRegRead`, das für einen
+fehlenden Schlüssel "" liefert. Aufrufe nach `On Error Resume Next` bleiben unverändert. Ein Aufruf von `NVOffset (n)`, den VPX 10.9 nicht mehr
+unterstützt, wird auskommentiert (markiert mit `' NVOffset is not supported by VPX 10.9 (VPX Optimizer)`), außer das
+Script definiert `NVOffset` selbst. Die Zeilennummern bleiben gleich. Ein Timer unter 17 ms (`uses a timer with a very
+short period`), dessen `_Timer`-Sub nur Objekte bewegt, dreht oder ein-/ausblendet (z. B. Kugelschatten,
+Flipper-Schatten, Spinner-Stangen), läuft danach einmal pro Bild (Intervall -1) statt bis zu 1000-mal pro Sekunde.
+Timer, die Subs des Scripts aufrufen, Sounds spielen, Zähler hochzählen oder deren Intervall das Script selbst setzt,
+bleiben unverändert. Ein Timer, der nur das FlexDMD-Bild an das DMD von VPX übergibt
+(`DMDColoredPixels = FlexDMD.DmdColoredPixels`), läuft mit 17 ms (knapp 60-mal pro Sekunde, so oft wie FlexDMD
+zeichnet) statt bei jedem Bild – bei 120 fps spart das die Hälfte dieser Arbeit.
+
+Ohne automatische Korrektur (auch VPX bietet keine): zu kurze Timer, statische Primitives, die das Script
+anspricht, Textbox-DMDs, `Execute`, VideoCap, fehlendes `vpmInit`.
+
+Ersetzt werden die Streams `GameStg/SoundN` und `GameStg/ImageN` und für die Korrekturen die betroffenen
+`GameStg/GameItemN`, `GameStg/GameData` (bei doppelten Deklarationen auch das Script) und die Prüfsumme `GameStg/MAC` (MD2 wie in VPX). Die Korrekturen werden
+nur angewendet, wenn sich die gespeicherte Prüfsumme des Tischs exakt nachrechnen lässt; sonst bleiben Tisch und
+Objekte unverändert. Alle anderen Streams bleiben bitgleich. Die Eingabedatei wird nie verändert.
+
+## Verwendung
+
+```
+vpx_optimizer "Tisch.vpx"        # Meldungen ausgeben, "Tisch (optimized).vpx" schreiben
+vpx_optimizer "Tisch.vpx" -a     # nur analysieren, nichts schreiben
+vpx_optimizer "Tisch.vpx" -a -v  # dazu alle Hinweise (Info) und jede Umwandlung
+vpx_optimizer "Tisch.vpx" -g     # Ausgabe auf Deutsch (Standard: Englisch), auch die Hilfe: -g --help
+vpx_optimizer "Tisch.vpx" -f     # Ausgabe auf Französisch, auch die Hilfe: -f --help
+vpx_optimizer "Tisch.vpx" -b     # Original wird "Tisch (old).vpx", der optimierte Tisch heißt "Tisch.vpx"
+```
+
+Die Ausgabe ist englisch; mit `-g` (`--german`) deutsch, mit `-f` (`--french`) französisch. Die Audit-Meldungen selbst stehen in allen Sprachen im
+englischen Wortlaut von VPX, damit sie sich mit dem VPX-Log vergleichen lassen.
+
+Ausgabe:
+1. alle Fehler und Warnungen des Tischs, im Wortlaut und in der Reihenfolge des VPX-Audits
+   (Script, Tisch-Einstellungen, Objekte, Materialien, Sounds, Bilder, Backdrops; gegen das Log von
+   VPX 10.9 geprüft). Die Hinweise (Info) werden gezählt, mit `-v` einzeln aufgelistet.
+2. Gesamtgröße der Sounds vorher -> nachher
+3. Gesamtgröße der Bilder vorher -> nachher
+4. Größe der VPX-Datei vorher -> nachher (bei `-a` berechnet, ohne zu schreiben)
+
+Danach: wie viele Meldungen behoben werden und welche bleiben; mit `-v` auch die Liste der Korrekturen.
+
+Mit `-b` (`--backup`) wird der optimierte Tisch zuerst daneben geschrieben; erst danach wird das Original in
+`<Name> (old).vpx` umbenannt und der optimierte Tisch bekommt den Originalnamen (so passen `.ini`, `.directb2s` und
+PuP-Pack weiter). Gibt es `<Name> (old).vpx` schon, bricht das Programm ab, ohne etwas zu ändern. Nicht zusammen mit
+`-a` oder `-o`.
+
+Weitere Optionen: `-o <Datei>`, `--no-sounds`, `--no-images`, `--mono-only` (nur den Mono-Fehler beheben),
+`--force-images` (auch umwandeln, wenn nicht kleiner), `--no-table-fixes` (nur Sounds und Bilder),
+`--ball-mapping` (auch die Kugel-Darstellung umstellen).
+
+Die Ausgabe ist farbig (Fehler rot, Warnungen gelb, Hinweise grau, Behobenes grün). Ohne Farben: `--no-color`
+oder Umgebungsvariable `NO_COLOR`; bei Umleitung in eine Datei werden die Farben automatisch weggelassen.
+
+Hinweis: Opus ist verlustbehaftet. Ein bereits verlustbehafteter Sound (MP3/Vorbis) bekommt eine zweite
+Kompressionsgeneration – wie beim Fix in VPX.
+
+## Bauen
+
+```
+cargo build --release
+```
+
+libopus wird mitgebaut und braucht cmake; `.cargo/config.toml` zeigt auf das cmake der Visual Studio Build Tools.
+
+Vergleich zweier Tische Stream für Stream: `cargo run --release --example compare -- a.vpx b.vpx`
