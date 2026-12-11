@@ -165,6 +165,15 @@ pub fn is_ogg_opus(data: &[u8]) -> bool {
     }
 }
 
+/// Channel count of an Ogg Opus file from its header, without decoding
+pub fn opus_channels(data: &[u8]) -> Option<usize> {
+    if !is_ogg_opus(data) {
+        return None;
+    }
+    let first = 27 + data[26] as usize;
+    data.get(first + 9).map(|&c| c as usize)
+}
+
 pub fn decode(data: &[u8]) -> Result<Pcm> {
     if is_ogg_opus(data) { decode_ogg_opus(data) } else { decode_symphonia(data) }
 }

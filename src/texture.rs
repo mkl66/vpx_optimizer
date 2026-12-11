@@ -40,6 +40,12 @@ fn read_fields(data: &[u8], pos: &mut usize, nested: bool) -> Result<Vec<Field>>
         }
         let payload = data[*pos + 8..*pos + 4 + size as usize].to_vec();
         *pos += 4 + size as usize;
+        if tag == BITS && !nested {
+            // Legacy bitmap: raw compressed data follows without BIFF framing, the rest is not parsed
+            fields.push(Field { tag, payload, children: None });
+            *pos = data.len();
+            return Ok(fields);
+        }
         let children = if tag == JPEG && payload.is_empty() { Some(read_fields(data, pos, true)?) } else { None };
         fields.push(Field { tag, payload, children });
         if tag == ENDB {
@@ -238,7 +244,7 @@ pub fn encode_webp(data: &[u8]) -> Result<Encoded> {
         config.quality = q as f32;
     } else {
         config.lossless = 1;
-        config.quality = 75.0;
+        config.quality = 50.0; // Lossless: the encoding effort; 50 is about a quarter faster than 75 for 0.1 % more bytes
         config.exact = 1; // Keep the colors of fully transparent pixels (seen through filtering at alpha edges)
     }
     let rgb;

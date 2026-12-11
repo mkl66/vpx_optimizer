@@ -1,6 +1,6 @@
 [package]
 name = "vpx_optimizer"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2024"
 license = "GPL-3.0-only"
 
@@ -21,3 +21,8 @@ rubato = "5.1.0"
 symphonia = { version = "0.6.1", default-features = false, features = ["wav", "pcm", "adpcm", "mp3", "ogg", "vorbis", "flac", "id3v1", "id3v2"] }
 uuid = "1"
 webp = "0.3.1"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"

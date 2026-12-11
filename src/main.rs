@@ -221,6 +221,10 @@ fn process_sound(stream: &[u8], version: i32, args: &Args) -> AssetResult {
     if args.no_sounds {
         return r;
     }
+    // An Ogg Opus file that is mono (or a backglass sound) needs no fix: no need to decode it
+    if sound::opus_channels(&s.data).is_some_and(|c| c == 1 || (c > 1 && s.backglass)) {
+        return r;
+    }
     let pcm = match sound::decode(&s.data) {
         Ok(p) => p,
         Err(e) => {
@@ -559,22 +563,38 @@ fn main() -> Result<()> {
             eprint!("\r{}", paint(color::DIM, tr!("Analysing sounds and images {n}/{total} ...", "Analysiere Sounds und Bilder {n}/{total} ...", "Analyse des sons et des images {n}/{total} ...")));
         }
     };
-    let sound_results: Vec<_> = sounds
+    // One pool for sounds and images, the biggest first so that no large asset is left for the end
+    enum Job<'a> {
+        Sound(&'a PathBuf, &'a [u8]),
+        Image(&'a PathBuf, &'a [u8]),
+    }
+    let mut jobs: Vec<Job> = sounds.iter().map(|(p, d)| Job::Sound(p, d)).chain(images.iter().map(|(p, d)| Job::Image(p, d))).collect();
+    jobs.sort_by_key(|j| match j {
+        Job::Sound(_, d) | Job::Image(_, d) => std::cmp::Reverse(d.len()),
+    });
+    let results: Vec<(bool, PathBuf, AssetResult)> = jobs
         .par_iter()
-        .map(|(p, d)| {
-            let r = process_sound(d, version, &args);
+        .with_max_len(1)
+        .map(|j| {
+            let r = match j {
+                Job::Sound(p, d) => (true, (*p).clone(), process_sound(d, version, &args)),
+                Job::Image(p, d) => (false, (*p).clone(), process_image(d, &args, &flexdmd)),
+            };
             tick();
-            ((*p).clone(), r)
+            r
         })
         .collect();
-    let image_results: Vec<_> = images
-        .par_iter()
-        .map(|(p, d)| {
-            let r = process_image(d, &args, &flexdmd);
-            tick();
-            ((*p).clone(), r)
-        })
-        .collect();
+    let (mut sound_results, mut image_results) = (Vec::new(), Vec::new());
+    for (is_sound, p, r) in results {
+        if is_sound { sound_results.push((p, r)) } else { image_results.push((p, r)) }
+    }
+    // Back to table order
+    let order = |v: &mut Vec<(PathBuf, AssetResult)>, list: &[(&PathBuf, &[u8])]| {
+        let index: HashMap<&PathBuf, usize> = list.iter().enumerate().map(|(i, (p, _))| (*p, i)).collect();
+        v.sort_by_key(|(p, _)| index[p]);
+    };
+    order(&mut sound_results, &sounds);
+    order(&mut image_results, &images);
     eprint!("\r{:60}\r", "");
 
     // Findings, in VPX's order: table and parts, sounds, images, backdrops
