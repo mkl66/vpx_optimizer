@@ -16,11 +16,11 @@ jobs:
       matrix:
         include:
           - os: windows-latest
-            asset: vpx_optimizer-windows-x64
+            platform: windows-x64
             exe: vpx_optimizer.exe
             gui: vpx_optimizer_gui.exe
           - os: ubuntu-latest
-            asset: vpx_optimizer-linux-x64
+            platform: linux-x64
             exe: vpx_optimizer
             gui: vpx_optimizer_gui
     runs-on: ${{ matrix.os }}
@@ -29,6 +29,9 @@ jobs:
       CMAKE: cmake
     steps:
       - uses: actions/checkout@v7
+      - name: Read the version
+        shell: bash
+        run: echo "VERSION=$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build
@@ -41,7 +44,7 @@ jobs:
           cp README.md README.de.md LICENSE dist/
       - uses: actions/upload-artifact@v7
         with:
-          name: ${{ matrix.asset }}
+          name: vpx_optimizer-${{ env.VERSION }}-${{ matrix.platform }}
           path: dist/*
 
   release:
