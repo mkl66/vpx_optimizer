@@ -127,5 +127,5 @@ Die Oberfläche hat drei Reiter; die ersten beiden ersetzen die PowerShell-Scrip
   liegt, auf Wunsch mit Backup (`(old).vpx`) und Überschreiben vorhandener `(optimized).vpx`.
 - **Einzelne Tische:** die Optionen des Kommandozeilenprogramms für gewählte Dateien.
 
-Die letzten Verzeichnisse, die Schwelle, die Optionen und die Sprache merkt sich das Programm (`gui.ini` im
+Das Verzeichnis (oben einmal gewählt, für Analyse und Optimierung), die Schwelle, die Optionen und die Sprache merkt sich das Programm (`gui.ini` im
 Konfigurationsordner des Benutzers).

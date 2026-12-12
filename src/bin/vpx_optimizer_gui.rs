@@ -44,14 +44,14 @@ struct App {
     backup: bool,
     verbose: bool,
     log: String,
+    /// The folder of the analysis and the optimization
+    path: String,
     // analysis
-    a_path: String,
     a_recurse: bool,
     a_include_optimized: bool,
     rows: Vec<Row>,
     rows_for: String,
     // optimization
-    o_path: String,
     o_recurse: bool,
     o_threshold: String,
     o_backup: bool,
@@ -100,12 +100,11 @@ impl App {
             backup: false,
             verbose: false,
             log: String::new(),
-            a_path: String::new(),
+            path: String::new(),
             a_recurse: false,
             a_include_optimized: false,
             rows: Vec::new(),
             rows_for: String::new(),
-            o_path: String::new(),
             o_recurse: false,
             o_threshold: "20".into(),
             o_backup: false,
@@ -143,10 +142,9 @@ impl App {
         [
             format!("lang={lang}"),
             format!("tab={tab}"),
-            format!("analyse_path={}", self.a_path),
+            format!("path={}", self.path),
             format!("analyse_recurse={}", b(self.a_recurse)),
             format!("analyse_include_optimized={}", b(self.a_include_optimized)),
-            format!("optimize_path={}", self.o_path),
             format!("optimize_recurse={}", b(self.o_recurse)),
             format!("threshold_mb={}", self.o_threshold),
             format!("optimize_backup={}", b(self.o_backup)),
@@ -181,10 +179,11 @@ impl App {
                         _ => Tab::Tables,
                     }
                 }
-                "analyse_path" => self.a_path = v.into(),
+                "path" => self.path = v.into(),
+                // Up to 1.0.0 analysis and optimization had their own folder
+                "analyse_path" | "optimize_path" if self.path.is_empty() => self.path = v.into(),
                 "analyse_recurse" => self.a_recurse = on,
                 "analyse_include_optimized" => self.a_include_optimized = on,
-                "optimize_path" => self.o_path = v.into(),
                 "optimize_recurse" => self.o_recurse = on,
                 "threshold_mb" => self.o_threshold = v.into(),
                 "optimize_backup" => self.o_backup = on,
@@ -290,7 +289,7 @@ impl App {
     fn start_analyse(&mut self) {
         let job = AnalyseJob {
             exe: optimizer_path(),
-            dir: PathBuf::from(self.a_path.trim()),
+            dir: PathBuf::from(self.path.trim()),
             recurse: self.a_recurse,
             include_optimized: self.a_include_optimized,
             extra: self.common_args(),
@@ -305,7 +304,7 @@ impl App {
         let threshold = self.o_threshold.trim().replace(',', ".").parse::<f64>().unwrap_or(0.0).max(0.0);
         let job = OptimizeJob {
             exe: optimizer_path(),
-            dir: PathBuf::from(self.o_path.trim()),
+            dir: PathBuf::from(self.path.trim()),
             recurse: self.o_recurse,
             threshold_mb: threshold,
             backup: self.o_backup,
@@ -386,22 +385,16 @@ impl App {
         }
     }
 
-    fn folder_row(&mut self, ui: &mut egui::Ui, analyse: bool) {
+    fn folder_row(&mut self, ui: &mut egui::Ui) {
         let l = self.lang;
         ui.horizontal(|ui| {
             ui.label(RichText::new(tr(l, "Folder:", "Verzeichnis:", "Dossier :")).strong().color(theme::YELLOW));
             let running = self.running;
-            let current = if analyse { self.a_path.clone() } else { self.o_path.clone() };
             let width = (ui.available_width() - 110.0).max(100.0);
-            let field = if analyse { &mut self.a_path } else { &mut self.o_path };
-            ui.add_enabled(!running, egui::TextEdit::singleline(field).desired_width(width));
+            ui.add_enabled(!running, egui::TextEdit::singleline(&mut self.path).desired_width(width));
             if theme::button(ui, !running, tr(l, "Browse ...", "Wählen ...", "Parcourir ...")) {
-                if let Some(p) = self.pick_folder(&current) {
-                    if analyse {
-                        self.a_path = p
-                    } else {
-                        self.o_path = p
-                    }
+                if let Some(p) = self.pick_folder(&self.path) {
+                    self.path = p;
                 }
             }
         });
@@ -469,7 +462,6 @@ impl App {
     fn analyse_tab(&mut self, ui: &mut egui::Ui) {
         let l = self.lang;
         theme::card(ui, theme::CYAN, |ui| {
-        self.folder_row(ui, true);
         ui.add_enabled_ui(!self.running, |ui| {
             ui.checkbox(&mut self.a_recurse, tr(l, "Include subfolders", "Unterverzeichnisse einbeziehen", "Inclure les sous-dossiers"));
             ui.checkbox(&mut self.a_include_optimized, tr(l, "Also analyse '(old)' and '(optimized)' files", "Auch '(old)'- und '(optimized)'-Dateien analysieren", "Analyser aussi les fichiers '(old)' et '(optimized)'"));
@@ -482,7 +474,7 @@ impl App {
             "Les résultats sont dans analyze.csv dans ce dossier ; les tables déjà analysées et inchangées sont ignorées.",
         ));
         });
-        let can = Path::new(self.a_path.trim()).is_dir();
+        let can = Path::new(self.path.trim()).is_dir();
         self.run_bar(ui, self.t("Analyse", "Analysieren", "Analyser"), can, App::start_analyse);
         ui.separator();
 
@@ -537,7 +529,6 @@ impl App {
     fn optimize_tab(&mut self, ui: &mut egui::Ui) {
         let l = self.lang;
         theme::card(ui, theme::ORANGE, |ui| {
-        self.folder_row(ui, false);
         ui.add_enabled_ui(!self.running, |ui| {
             ui.horizontal(|ui| {
                 ui.label(tr(l, "Optimize tables that save more than", "Tische optimieren, die mehr einsparen als", "Optimiser les tables qui économisent plus de"));
@@ -556,7 +547,7 @@ impl App {
             "Utilise analyze.csv du dossier (lancer d'abord l'analyse). Les options doivent correspondre à celles de l'analyse.",
         ));
         });
-        let can = Path::new(self.o_path.trim()).is_dir();
+        let can = Path::new(self.path.trim()).is_dir();
         self.run_bar(ui, self.t("Optimize", "Optimieren", "Optimiser"), can, App::start_optimize);
         ui.separator();
 
@@ -730,10 +721,12 @@ impl eframe::App for App {
             }
         }
         // Show the results already stored in the folder
-        if !self.running && self.rows_for != self.a_path {
-            self.rows = batch::read_csv(&Path::new(self.a_path.trim()).join(batch::CSV_NAME));
+        if !self.running && self.rows_for != self.path {
+            self.rows = batch::read_csv(&Path::new(self.path.trim()).join(batch::CSV_NAME));
             batch::sort_rows(&mut self.rows);
-            self.rows_for = self.a_path.clone();
+            self.opt_rows.clear();
+            self.status.clear();
+            self.rows_for = self.path.clone();
         }
 
         egui::CentralPanel::default().show(root, |ui| {
@@ -774,6 +767,10 @@ impl eframe::App for App {
             });
             theme::rainbow_line(ui);
             ui.add_space(4.0);
+            if self.tab != Tab::Tables {
+                self.folder_row(ui);
+                ui.add_space(2.0);
+            }
             match self.tab {
                 Tab::Tables => self.tables_tab(ui),
                 Tab::Analyse => self.analyse_tab(ui),

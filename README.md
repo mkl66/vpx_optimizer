@@ -127,4 +127,4 @@ The GUI has three tabs, the first two replace the PowerShell scripts `VPX-Erspar
   optional backup (`(old).vpx`) and overwriting of existing `(optimized).vpx` files.
 - **Single tables:** the options of the command line program for chosen files.
 
-The last folders, the threshold, the options and the language are remembered (`gui.ini` in the user's configuration folder).
+The folder (chosen once at the top, for analysis and optimization), the threshold, the options and the language are remembered (`gui.ini` in the user's configuration folder).
