@@ -7,9 +7,11 @@ pub const ORANGE: Color32 = Color32::from_rgb(0xff, 0x9f, 0x1c);
 pub const PINK: Color32 = Color32::from_rgb(0xff, 0x2f, 0x92);
 pub const YELLOW: Color32 = Color32::from_rgb(0xff, 0xf0, 0x4d);
 pub const GREEN: Color32 = Color32::from_rgb(0x39, 0xf2, 0x8b);
-pub const PURPLE: Color32 = Color32::from_rgb(0xa5, 0x6b, 0xff);
+pub const TEAL: Color32 = Color32::from_rgb(0x2e, 0xd6, 0xa8);
+/// The color of every button
+pub const BUTTON: Color32 = Color32::from_rgb(0x7d, 0xf5, 0x9b);
 pub const RED: Color32 = Color32::from_rgb(0xff, 0x55, 0x5f);
-pub const GRAY: Color32 = Color32::from_rgb(0x8a, 0x88, 0xa0);
+pub const GRAY: Color32 = Color32::from_rgb(0x86, 0x98, 0x8e);
 
 const LOGO: &[u8] = include_bytes!("../../assets/logo.png");
 
@@ -23,21 +25,21 @@ pub fn apply(ctx: &egui::Context) {
     ctx.set_theme(egui::Theme::Dark);
     let mut v = egui::Visuals::dark();
     v.panel_fill = Color32::BLACK;
-    v.window_fill = Color32::from_rgb(0x10, 0x0a, 0x22);
-    v.extreme_bg_color = Color32::from_rgb(0x14, 0x0e, 0x2b);
-    v.faint_bg_color = Color32::from_rgb(0x14, 0x10, 0x28);
+    v.window_fill = Color32::from_rgb(0x07, 0x16, 0x10);
+    v.extreme_bg_color = Color32::from_rgb(0x0b, 0x1d, 0x15);
+    v.faint_bg_color = Color32::from_rgb(0x0d, 0x1c, 0x16);
     v.hyperlink_color = CYAN;
-    v.selection.bg_fill = Color32::from_rgb(0x6a, 0x1f, 0xb0);
+    v.selection.bg_fill = Color32::from_rgb(0x1f, 0x6b, 0x47);
     v.selection.stroke = Stroke::new(1.0, CYAN);
     let radius = CornerRadius::same(7);
     let w = &mut v.widgets;
-    w.noninteractive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(0x3a, 0x2a, 0x66));
-    w.noninteractive.fg_stroke = Stroke::new(1.0, Color32::from_rgb(0xd8, 0xd6, 0xf0));
+    w.noninteractive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(0x1f, 0x4a, 0x36));
+    w.noninteractive.fg_stroke = Stroke::new(1.0, Color32::from_rgb(0xdc, 0xe6, 0xe0));
     for (state, fill, line) in [
-        (&mut w.inactive, Color32::from_rgb(0x2b, 0x1c, 0x55), Color32::from_rgb(0x55, 0x3a, 0x9a)),
-        (&mut w.hovered, Color32::from_rgb(0x43, 0x28, 0x80), CYAN),
-        (&mut w.active, Color32::from_rgb(0x6a, 0x1f, 0xb0), PINK),
-        (&mut w.open, Color32::from_rgb(0x2b, 0x1c, 0x55), PURPLE),
+        (&mut w.inactive, Color32::from_rgb(0x12, 0x35, 0x26), Color32::from_rgb(0x2f, 0x7d, 0x55)),
+        (&mut w.hovered, Color32::from_rgb(0x1c, 0x52, 0x39), BUTTON),
+        (&mut w.active, Color32::from_rgb(0x27, 0x70, 0x4d), BUTTON),
+        (&mut w.open, Color32::from_rgb(0x12, 0x35, 0x26), BUTTON),
     ] {
         state.bg_fill = fill;
         state.weak_bg_fill = fill;
@@ -51,24 +53,29 @@ pub fn apply(ctx: &egui::Context) {
     });
 }
 
-/// A tab: filled with its color when selected, else only its text is colored
-pub fn tab_button(ui: &mut egui::Ui, selected: bool, text: &str, color: Color32) -> bool {
-    let label = RichText::new(text).size(15.0).strong().color(if selected { Color32::BLACK } else { color });
+/// A tab: filled when selected, else only outlined
+pub fn tab_button(ui: &mut egui::Ui, selected: bool, text: &str) -> bool {
+    let label = RichText::new(text).size(15.0).strong().color(if selected { Color32::BLACK } else { BUTTON });
     let button = egui::Button::new(label)
-        .fill(if selected { color } else { Color32::from_rgb(0x12, 0x0c, 0x24) })
-        .stroke(Stroke::new(1.5, color))
+        .fill(if selected { BUTTON } else { Color32::from_rgb(0x06, 0x14, 0x0e) })
+        .stroke(Stroke::new(1.5, BUTTON))
         .corner_radius(CornerRadius::same(14))
         .min_size(Vec2::new(120.0, 30.0));
     ui.add(button).clicked()
 }
 
 /// The big start (or stop) button
-pub fn action_button(ui: &mut egui::Ui, enabled: bool, text: &str, color: Color32) -> bool {
+pub fn action_button(ui: &mut egui::Ui, enabled: bool, text: &str) -> bool {
     let button = egui::Button::new(RichText::new(text).size(17.0).strong().color(Color32::BLACK))
-        .fill(color)
+        .fill(BUTTON)
         .corner_radius(CornerRadius::same(10))
         .min_size(Vec2::new(150.0, 36.0));
     ui.add_enabled(enabled, button).clicked()
+}
+
+/// Any other button
+pub fn button(ui: &mut egui::Ui, enabled: bool, text: &str) -> bool {
+    ui.add_enabled(enabled, egui::Button::new(RichText::new(text).color(Color32::BLACK)).fill(BUTTON)).clicked()
 }
 
 /// A summary figure: small caption over a big colored value, in a colored frame
@@ -89,7 +96,7 @@ pub fn chip(ui: &mut egui::Ui, caption: &str, value: &str, color: Color32) {
 /// A colored frame around a group of settings
 pub fn card(ui: &mut egui::Ui, color: Color32, add: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::new()
-        .fill(Color32::from_rgb(0x0c, 0x08, 0x1a))
+        .fill(Color32::from_rgb(0x06, 0x10, 0x0b))
         .stroke(Stroke::new(1.0, color.gamma_multiply(0.55)))
         .corner_radius(CornerRadius::same(12))
         .inner_margin(egui::Margin::same(10))
@@ -102,7 +109,7 @@ pub fn card(ui: &mut egui::Ui, color: Color32, add: impl FnOnce(&mut egui::Ui)) 
 /// A thin line running through the colors of the logo
 pub fn rainbow_line(ui: &mut egui::Ui) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 3.0), egui::Sense::hover());
-    let colors = [CYAN, PURPLE, PINK, ORANGE, YELLOW];
+    let colors = [CYAN, BUTTON, YELLOW, ORANGE, PINK];
     let mut mesh = Mesh::default();
     for (i, c) in colors.iter().enumerate() {
         let x = rect.left() + rect.width() * i as f32 / (colors.len() - 1) as f32;
@@ -117,21 +124,22 @@ pub fn rainbow_line(ui: &mut egui::Ui) {
     ui.painter().add(egui::Shape::mesh(mesh));
 }
 
-/// The program name, each letter in its own color
+/// The program name, bold and cyan (the built-in font has no bold face, so it is drawn several times, slightly shifted)
 pub fn title(ui: &mut egui::Ui) {
-    let colors = [CYAN, CYAN, PURPLE, PINK, ORANGE, YELLOW, GREEN, CYAN, PURPLE, PINK, ORANGE, YELLOW, GREEN];
-    let mut job = egui::text::LayoutJob::default();
-    for (i, c) in "VPX Optimizer".chars().enumerate() {
-        job.append(&c.to_string(), 0.0, egui::TextFormat { font_id: egui::FontId::proportional(28.0), color: colors[i % colors.len()], ..Default::default() });
+    let galley = ui.painter().layout_no_wrap("VPX Optimizer".into(), egui::FontId::proportional(30.0), CYAN);
+    let (rect, _) = ui.allocate_exact_size(galley.size() + Vec2::new(2.0, 1.0), egui::Sense::hover());
+    for dx in [0.0, 0.5, 1.0, 1.5] {
+        for dy in [0.0, 0.5] {
+            ui.painter().galley(rect.min + Vec2::new(dx, dy), galley.clone(), CYAN);
+        }
     }
-    ui.label(job);
 }
 
 /// A bar showing 'fraction' (0..1) with the text next to it
 pub fn percent_bar(ui: &mut egui::Ui, fraction: f32, text: &str, color: Color32) {
     ui.horizontal(|ui| {
         let (rect, _) = ui.allocate_exact_size(Vec2::new(70.0, 10.0), egui::Sense::hover());
-        ui.painter().rect_filled(rect, 5.0, Color32::from_rgb(0x24, 0x1a, 0x45));
+        ui.painter().rect_filled(rect, 5.0, Color32::from_rgb(0x14, 0x33, 0x24));
         let mut filled = rect;
         filled.set_width(rect.width() * fraction.clamp(0.0, 1.0));
         ui.painter().rect_filled(filled, 5.0, color);

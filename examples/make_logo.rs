@@ -59,16 +59,16 @@ fn ball(x: f32, y: f32) -> Option<Rgb> {
     // Mirrored surroundings: bright sky above, a dark horizon, a colored floor below
     let horizon = reflect_y + 0.12 * (reflect_x * 3.0).sin();
     let mut c = if horizon < 0.02 {
-        mix(hex(0x6f8fd0), hex(0xf4fbff), (-horizon * 1.5).min(1.0))
+        mix(hex(0x5fb0c0), hex(0xf4fbff), (-horizon * 1.5).min(1.0))
     } else {
-        mix(hex(0x160d33), hex(0x8a5cf0), (horizon - 0.05) * 1.1)
+        mix(hex(0x06231a), hex(0x35c98a), (horizon - 0.05) * 1.1)
     };
     // Reflections of the orange plate above, the magenta plate below and the cyan columns
     c = mix(c, hex(0xffa21f), (-v - 0.62) * 3.0 * (1.0 - u.abs()));
     c = mix(c, hex(0xff2f92), (v - 0.55) * 2.4 * (1.0 - u.abs() * 0.7));
     c = mix(c, hex(0x1fe5ff), (u.abs() - 0.68) * 2.6 * (1.0 - v.abs()));
     // Rim and highlights
-    c = mix(c, hex(0x0b0820), (r2 - 0.86) * 6.0);
+    c = mix(c, hex(0x04140d), (r2 - 0.86) * 6.0);
     let spot = |px: f32, py: f32, s: f32| (-(((u - px).powi(2) + (v - py).powi(2)) / (s * s))).exp();
     c = mix(c, [255.0; 3], spot(-0.36, -0.40, 0.17) * 1.2);
     c = mix(c, [255.0; 3], spot(0.42, 0.34, 0.08) * 0.8);
@@ -82,10 +82,10 @@ fn pixel(x: f32, y: f32) -> Option<Rgb> {
         return None;
     }
     if tile > -18.0 {
-        return Some(mix(hex(0x1fe5ff), hex(0xff2f92), (x + y - 200.0) / 1650.0));
+        return Some(mix(hex(0x1fe5ff), hex(0x7df59b), (x + y - 200.0) / 1650.0));
     }
     let glow = (-((x - 512.0).powi(2) + (y - 590.0).powi(2)) / 90000.0).exp();
-    let mut c = mix(mix(hex(0x1c0f3f), hex(0x04040a), y / 1000.0), hex(0x6a1fb0), glow * 0.75);
+    let mut c = mix(mix(hex(0x0c3324), hex(0x030806), y / 1000.0), hex(0x13804f), glow * 0.75);
 
     // Columns and top beam of the press
     for rect in [(150.0, 190.0, 222.0, 900.0), (802.0, 190.0, 874.0, 900.0)] {

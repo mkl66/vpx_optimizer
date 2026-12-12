@@ -362,26 +362,17 @@ impl App {
         });
     }
 
-    fn accent(&self) -> egui::Color32 {
-        match self.tab {
-            Tab::Analyse => theme::CYAN,
-            Tab::Optimize => theme::ORANGE,
-            Tab::Tables => theme::PINK,
-        }
-    }
-
     fn run_bar(&mut self, ui: &mut egui::Ui, label: &str, can_start: bool, start: fn(&mut App)) {
-        let accent = self.accent();
         ui.horizontal(|ui| {
             if self.running {
-                if theme::action_button(ui, true, self.t("Stop", "Abbrechen", "Arrêter"), theme::RED) {
+                if theme::action_button(ui, true, self.t("Stop", "Abbrechen", "Arrêter")) {
                     self.stop.store(true, Ordering::Relaxed);
                 }
                 ui.spinner();
                 ui.label(RichText::new(&self.status).strong().color(theme::YELLOW));
                 ui.label(RichText::new(&self.progress).color(theme::GRAY));
             } else {
-                if theme::action_button(ui, can_start, label, accent) {
+                if theme::action_button(ui, can_start, label) {
                     start(self);
                 }
                 ui.label(RichText::new(&self.status).color(theme::YELLOW));
@@ -391,7 +382,7 @@ impl App {
         if self.running && m > 0 {
             // The tables finished before the current one
             let done = (n - 1) as f32 / m as f32;
-            ui.add(egui::ProgressBar::new(done).fill(accent).text(RichText::new(format!("{n}/{m}")).strong().color(egui::Color32::WHITE)));
+            ui.add(egui::ProgressBar::new(done).fill(theme::TEAL).text(RichText::new(format!("{n}/{m}")).strong().color(egui::Color32::BLACK)));
         }
     }
 
@@ -404,7 +395,7 @@ impl App {
             let width = (ui.available_width() - 110.0).max(100.0);
             let field = if analyse { &mut self.a_path } else { &mut self.o_path };
             ui.add_enabled(!running, egui::TextEdit::singleline(field).desired_width(width));
-            if ui.add_enabled(!running, egui::Button::new(tr(l, "Browse ...", "Wählen ...", "Parcourir ..."))).clicked() {
+            if theme::button(ui, !running, tr(l, "Browse ...", "Wählen ...", "Parcourir ...")) {
                 if let Some(p) = self.pick_folder(&current) {
                     if analyse {
                         self.a_path = p
@@ -420,14 +411,14 @@ impl App {
         let l = self.lang;
         ui.horizontal(|ui| {
             ui.add_enabled_ui(!self.running, |ui| {
-                if ui.button(tr(l, "Add tables ...", "Tische hinzufügen ...", "Ajouter des tables ...")).clicked() {
+                if theme::button(ui, true, tr(l, "Add tables ...", "Tische hinzufügen ...", "Ajouter des tables ...")) {
                     if let Some(files) = rfd::FileDialog::new().add_filter("VPX", &["vpx"]).pick_files() {
                         for f in files {
                             self.add(f);
                         }
                     }
                 }
-                if ui.button(tr(l, "Clear list", "Liste leeren", "Vider la liste")).clicked() {
+                if theme::button(ui, true, tr(l, "Clear list", "Liste leeren", "Vider la liste")) {
                     self.tables.clear();
                 }
             });
@@ -440,7 +431,7 @@ impl App {
             }
             for (i, t) in self.tables.iter().enumerate() {
                 ui.horizontal(|ui| {
-                    if ui.add_enabled(!self.running, egui::Button::new("x").small()).clicked() {
+                    if theme::button(ui, !self.running, "x") {
                         remove = Some(i);
                     }
                     ui.label(t.display().to_string());
@@ -464,7 +455,7 @@ impl App {
         let label = if self.analyse_only { self.t("Analyse", "Analysieren", "Analyser") } else { self.t("Optimize", "Optimieren", "Optimiser") };
         let can = !self.tables.is_empty();
         self.run_bar(ui, label, can, App::start_tables);
-        if !self.running && !self.log.is_empty() && ui.button(self.t("Copy output", "Ausgabe kopieren", "Copier la sortie")).clicked() {
+        if !self.running && !self.log.is_empty() && theme::button(ui, true, self.t("Copy output", "Ausgabe kopieren", "Copier la sortie")) {
             ui.ctx().copy_text(self.log.clone());
         }
         egui::ScrollArea::both().id_salt("log").stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
@@ -502,7 +493,7 @@ impl App {
             let failed = self.rows.len() - ok.len();
             let pct_text = format!("{pct:.1} %");
             ui.horizontal_wrapped(|ui| {
-                theme::chip(ui, self.t("Tables", "Tische", "Tables"), &ok.len().to_string(), theme::PURPLE);
+                theme::chip(ui, self.t("Tables", "Tische", "Tables"), &ok.len().to_string(), theme::TEAL);
                 theme::chip(ui, self.t("Size", "Größe", "Taille"), &self.size(Some(old)), theme::CYAN);
                 theme::chip(ui, self.t("Optimized", "Optimiert", "Optimisé"), &self.size(Some(new)), theme::PINK);
                 theme::chip(ui, self.t("Saved", "Eingespart", "Économie"), &self.size(Some(saved)), theme::GREEN);
@@ -516,7 +507,7 @@ impl App {
         egui::ScrollArea::both().id_salt("rows").auto_shrink([false, false]).show(ui, |ui| {
             egui::Grid::new("rows_grid").striped(true).num_columns(7).spacing([16.0, 5.0]).show(ui, |ui| {
                 for h in headers {
-                    ui.label(RichText::new(h).strong().color(theme::PURPLE));
+                    ui.label(RichText::new(h).strong().color(theme::TEAL));
                 }
                 ui.end_row();
                 for r in &self.rows {
@@ -575,7 +566,7 @@ impl App {
             let skipped = self.t("skipped", "übersprungen", "ignorée");
             let expected: f64 = self.opt_rows.iter().filter(|r| !r.status.starts_with(skipped)).map(|r| r.expected).sum();
             ui.horizontal_wrapped(|ui| {
-                theme::chip(ui, self.t("Optimized", "Optimiert", "Optimisées"), &done.len().to_string(), theme::PURPLE);
+                theme::chip(ui, self.t("Optimized", "Optimiert", "Optimisées"), &done.len().to_string(), theme::TEAL);
                 theme::chip(ui, self.t("Expected", "Erwartet", "Attendu"), &self.size(Some(expected)), theme::CYAN);
                 theme::chip(ui, self.t("Saved", "Eingespart", "Économie"), &self.size(Some(saved)), theme::GREEN);
             });
@@ -584,7 +575,7 @@ impl App {
         egui::ScrollArea::both().id_salt("opt_rows").auto_shrink([false, false]).show(ui, |ui| {
             egui::Grid::new("opt_grid").striped(true).num_columns(6).spacing([16.0, 5.0]).show(ui, |ui| {
                 for h in headers {
-                    ui.label(RichText::new(h).strong().color(theme::PURPLE));
+                    ui.label(RichText::new(h).strong().color(theme::TEAL));
                 }
                 ui.end_row();
                 for r in &self.opt_rows {
@@ -635,7 +626,7 @@ fn log_color(line: &str) -> egui::Color32 {
     } else if t.contains(" -> ") {
         theme::GREEN
     } else {
-        egui::Color32::from_rgb(0xc4, 0xc1, 0xdc)
+        egui::Color32::from_rgb(0xc6, 0xd4, 0xcc)
     }
 }
 
@@ -760,9 +751,9 @@ impl eframe::App for App {
                 });
                 ui.add_space(14.0);
                 ui.add_enabled_ui(!self.running, |ui| {
-                    for (tab, color) in [(Tab::Analyse, theme::CYAN), (Tab::Optimize, theme::ORANGE), (Tab::Tables, theme::PINK)] {
+                    for tab in [Tab::Analyse, Tab::Optimize, Tab::Tables] {
                         let text = self.tab_text(tab);
-                        if theme::tab_button(ui, self.tab == tab, text, color) {
+                        if theme::tab_button(ui, self.tab == tab, text) {
                             self.tab = tab;
                         }
                     }
