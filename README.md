@@ -1,5 +1,7 @@
 # VPX Optimizer
 
+<img src="assets/logo.png" alt="Logo" width="160">
+
 [Deutsch](README.de.md)
 
 Fixes the sound and image findings of the table audit of Visual Pinball X (10.8.1 / 10.9) by re-encoding the

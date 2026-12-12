@@ -1,6 +1,6 @@
 [package]
 name = "vpx_optimizer"
-version = "0.9.0"
+version = "1.0.0"
 edition = "2024"
 license = "GPL-3.0-only"
 
@@ -17,6 +17,9 @@ path = "src/main.rs"
 name = "vpx_optimizer_gui"
 path = "src/bin/vpx_optimizer_gui.rs"
 required-features = ["gui"]
+
+[build-dependencies]
+winresource = "0.1"
 
 [dependencies]
 eframe = { version = "0.38.0", optional = true }
