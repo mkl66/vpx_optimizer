@@ -11,7 +11,7 @@ mod batch;
 #[path = "../gui/theme.rs"]
 mod theme;
 
-use batch::{AnalyseJob, Lang, Msg, OptRow, OptimizeJob, Row, tr};
+use batch::{AnalyseJob, Lang, Msg, NvOffsetJob, OptRow, OptimizeJob, Row, tr};
 use eframe::egui;
 use eframe::egui::RichText;
 use std::io::Read;
@@ -300,6 +300,12 @@ impl App {
         std::thread::spawn(move || batch::analyse(job, stop, tx));
     }
 
+    fn start_nvoffset(&mut self) {
+        let job = NvOffsetJob { exe: optimizer_path(), dir: PathBuf::from(self.path.trim()), recurse: self.a_recurse, comma: self.comma(), lang: self.lang };
+        let (tx, stop) = self.begin();
+        std::thread::spawn(move || batch::remove_nvoffset(job, stop, tx));
+    }
+
     fn start_optimize(&mut self) {
         let threshold = self.o_threshold.trim().replace(',', ".").parse::<f64>().unwrap_or(0.0).max(0.0);
         let job = OptimizeJob {
@@ -373,6 +379,16 @@ impl App {
             } else {
                 if theme::action_button(ui, can_start, label) {
                     start(self);
+                }
+                if self.tab == Tab::Analyse {
+                    let hint = self.t(
+                        "Comments out 'NVOffset' in the script of all tables of the folder. The originals are kept as '(old).vpx'.",
+                        "Kommentiert 'NVOffset' im Script aller Tische des Verzeichnisses aus. Die Originale bleiben als '(old).vpx' erhalten.",
+                        "Met 'NVOffset' en commentaire dans le script de toutes les tables du dossier. Les originaux restent en '(old).vpx'.",
+                    );
+                    if theme::hinted_action_button(ui, can_start, "NVOffset remove", hint) {
+                        self.start_nvoffset();
+                    }
                 }
                 ui.label(RichText::new(&self.status).color(theme::YELLOW));
             }
@@ -482,7 +498,7 @@ impl App {
         let (old, new, saved): (f64, f64, f64) = ok.iter().fold((0.0, 0.0, 0.0), |a, r| (a.0 + r.old.unwrap_or(0.0), a.1 + r.new.unwrap_or(0.0), a.2 + r.saved.unwrap_or(0.0)));
         if !self.rows.is_empty() {
             let pct = if old > 0.0 { 100.0 * saved / old } else { 0.0 };
-            let failed = self.rows.len() - ok.len();
+            let failed = self.rows.iter().filter(|r| r.status.starts_with("Fehler")).count();
             let pct_text = format!("{pct:.1} %");
             ui.horizontal_wrapped(|ui| {
                 theme::chip(ui, self.t("Tables", "Tische", "Tables"), &ok.len().to_string(), theme::TEAL);
@@ -495,9 +511,9 @@ impl App {
                 }
             });
         }
-        let headers = [self.t("Table", "Tisch", "Table"), self.t("Date", "Datum", "Date"), self.t("Size", "Größe", "Taille"), self.t("New size", "Neue Größe", "Nouvelle taille"), self.t("Saved", "Eingespart", "Économie"), "%", "Status"];
+        let headers = [self.t("Table", "Tisch", "Table"), self.t("Date", "Datum", "Date"), self.t("Size", "Größe", "Taille"), self.t("New size", "Neue Größe", "Nouvelle taille"), self.t("Saved", "Eingespart", "Économie"), "%", "Status", "NVOffset"];
         egui::ScrollArea::both().id_salt("rows").auto_shrink([false, false]).show(ui, |ui| {
-            egui::Grid::new("rows_grid").striped(true).num_columns(7).spacing([16.0, 5.0]).show(ui, |ui| {
+            egui::Grid::new("rows_grid").striped(true).num_columns(8).spacing([16.0, 5.0]).show(ui, |ui| {
                 for h in headers {
                     ui.label(RichText::new(h).strong().color(theme::TEAL));
                 }
@@ -520,6 +536,8 @@ impl App {
                     }
                     let status = if r.status == "OK" { theme::GREEN } else { theme::RED };
                     ui.label(RichText::new(&r.status).color(status));
+                    let mark = if r.nvoffset.starts_with("Fehler") { theme::RED } else { theme::GREEN };
+                    ui.label(RichText::new(&r.nvoffset).color(mark));
                     ui.end_row();
                 }
             });

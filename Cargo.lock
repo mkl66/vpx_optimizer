@@ -4122,7 +4122,7 @@ dependencies = [
 
 [[package]]
 name = "vpx_optimizer"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "anstream",
  "anstyle",

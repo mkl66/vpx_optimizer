@@ -98,6 +98,10 @@ struct Args {
     /// Output without colors
     #[arg(long)]
     no_color: bool,
+    /// Only comment out the calls of 'NVOffset' in the table's script (nothing else is changed). The table
+    /// keeps its name, the original stays as '<name> (old).vpx' if that does not exist yet
+    #[arg(long, conflicts_with_all = ["output", "backup"])]
+    nvoffset_only: bool,
     /// Only recompute the checksum (GameStg/MAC) and compare it with the stored one
     #[arg(long, hide = true)]
     check_mac: bool,
@@ -134,6 +138,7 @@ fn german_help(cmd: clap::Command) -> clap::Command {
         ("force_images", "Bilder auch dann umwandeln, wenn die Datei dadurch nicht kleiner wird"),
         ("no_table_fixes", "Die VPX-eigenen Korrekturen an Tisch und Objekten nicht anwenden (nur Sounds und Bilder)"),
         ("ball_mapping", "Auch die veraltete 'spherical mapping' der Kugel abschalten (ändert das Aussehen der Kugel)"),
+        ("nvoffset_only", "Nur die 'NVOffset'-Aufrufe im Script auskommentieren; der Tisch behält seinen Namen, das Original bleibt als '(old).vpx', falls es das noch nicht gibt"),
         ("no_color", "Ausgabe ohne Farben"),
         ("verbose", "Auch die Hinweise (Info) des Audits und jede Umwandlung einzeln auflisten"),
         ("german", "Ausgabe auf Deutsch"),
@@ -164,6 +169,7 @@ fn french_help(cmd: clap::Command) -> clap::Command {
         ("force_images", "Convertir les images même si le fichier ne devient pas plus petit"),
         ("no_table_fixes", "Ne pas appliquer les corrections propres à VPX sur la table et les objets (seulement sons et images)"),
         ("ball_mapping", "Désactiver aussi l'ancien 'spherical mapping' de la bille (change l'aspect de la bille)"),
+        ("nvoffset_only", "Seulement mettre en commentaire les appels 'NVOffset' du script ; la table garde son nom, l'original reste en '(old).vpx' s'il n'existe pas encore"),
         ("no_color", "Sortie sans couleurs"),
         ("verbose", "Lister aussi les remarques (info) de l'audit et chaque conversion"),
         ("german", "Sortie en allemand"),
@@ -491,6 +497,44 @@ fn table_fixes<'a>(file: &vpx::VpxFile, items: impl Iterator<Item = &'a Item>) -
     Ok(TableFixes { replacements, added, applied: true })
 }
 
+/// --nvoffset-only. The first word after 'NVOffset:' of the output is read by the GUI, do not translate
+fn nvoffset_only(args: &Args, file: &vpx::VpxFile) -> Result<()> {
+    // VPX runs a script file of the same name instead of the one in the table
+    if args.table.with_extension("vbs").exists() {
+        println!("NVOffset: sidecar ('{}' replaces the table's script and is not changed)", args.table.with_extension("vbs").display());
+    }
+    let (places, change) = match audit::nvoffset(file) {
+        audit::NvOffset::Unused => {
+            println!("NVOffset: unused");
+            return Ok(());
+        }
+        audit::NvOffset::Removed => {
+            println!("NVOffset: already-removed");
+            return Ok(());
+        }
+        audit::NvOffset::Found(places, change) => (places, change),
+    };
+    if args.analyse {
+        println!("NVOffset: found {places}");
+        return Ok(());
+    }
+    let item = Item::new(Severity::Error, "NVOffset".to_string()).with_fix(vec![change]);
+    let fixes = table_fixes(file, std::iter::once(&item)).map_err(|why| anyhow::anyhow!(why))?;
+    let temporary = temporary_output(&args.table);
+    file.write(&temporary, &fixes.replacements, &fixes.added)?;
+    let old = old_name(&args.table);
+    if old.exists() {
+        // The original is kept already
+        std::fs::rename(&temporary, &args.table)
+            .with_context(|| tr!("'{}' cannot be written", "'{}' kann nicht geschrieben werden", "impossible d'écrire '{}'", args.table.display()))?;
+        println!("NVOffset: removed {places}");
+    } else {
+        swap_names(&args.table, &old, &temporary)?;
+        println!("NVOffset: removed {places} (original: {})", old.display());
+    }
+    Ok(())
+}
+
 fn percent(before: usize, after: usize) -> String {
     if before == 0 {
         return String::new();
@@ -535,6 +579,9 @@ fn main() -> Result<()> {
 
     println!("{} {} ...", paint(color::DIM, tr!("Reading", "Lese", "Lecture de")), paint(color::NAME, args.table.display()));
     let file = vpx::VpxFile::read(&args.table)?;
+    if args.nvoffset_only {
+        return nvoffset_only(&args, &file);
+    }
     let version = file.file_version();
     let sounds = numbered(&file, "Sound");
     let images = numbered(&file, "Image");

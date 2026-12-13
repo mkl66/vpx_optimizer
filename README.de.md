@@ -117,6 +117,10 @@ Vergleich zweier Tische Stream für Stream: `cargo run --release --example compa
 Drag & Drop), Optionen und Sprache, startet `vpx_optimizer` für jeden Tisch und zeigt dessen Ausgabe. Es sucht
 `vpx_optimizer` neben sich, dann im PATH.
 
+Der Knopf **NVOffset remove** im Reiter Analyse kommentiert die `NVOffset`-Aufrufe im Script aller Tische des
+Verzeichnisses aus (`vpx_optimizer --nvoffset-only`, sonst wird nichts geändert), behält die Originale als `(old).vpx`
+und markiert die Tische in `analyze.csv` als bereinigt.
+
 Die Oberfläche hat drei Reiter; die ersten beiden ersetzen die PowerShell-Scripte `VPX-Ersparnis.ps1` und `VPX-Optimieren.ps1`:
 
 - **Analyse:** analysiert alle Tische eines Verzeichnisses (auf Wunsch mit Unterverzeichnissen) und legt das Ergebnis als

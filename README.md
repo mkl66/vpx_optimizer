@@ -118,6 +118,10 @@ Comparing two tables stream by stream: `cargo run --release --example compare --
 (button or drag and drop), the options and the language, runs `vpx_optimizer` for every table and shows its output.
 It looks for `vpx_optimizer` next to itself, then in PATH.
 
+The button **NVOffset remove** on the analysis tab comments out the `NVOffset` calls in the script of all tables of the
+folder (`vpx_optimizer --nvoffset-only`, nothing else is changed), keeps the originals as `(old).vpx` and marks the
+tables as cleaned in `analyze.csv`.
+
 The GUI has three tabs, the first two replace the PowerShell scripts `VPX-Ersparnis.ps1` and `VPX-Optimieren.ps1`:
 
 - **Analysis:** analyses all tables of a folder (optionally with subfolders) and keeps the result in `analyze.csv` in

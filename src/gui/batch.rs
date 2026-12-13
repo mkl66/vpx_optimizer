@@ -40,6 +40,8 @@ pub struct Row {
     pub saved: Option<f64>,
     pub status: String,
     pub analysed: String,
+    /// Set by 'NVOffset remove': cleaned, or why not
+    pub nvoffset: String,
     pub path: PathBuf,
 }
 
@@ -113,6 +115,7 @@ pub fn read_csv(path: &Path) -> Vec<Row> {
         return Vec::new();
     };
     let analysed = col("Analysiert am");
+    let nvoffset = col("NVOffset");
     rows[1..]
         .iter()
         .filter(|r| r.len() > file && !r[file].is_empty())
@@ -125,6 +128,7 @@ pub fn read_csv(path: &Path) -> Vec<Row> {
                 saved: mb_field(&r[saved]),
                 status: r[status].clone(),
                 analysed: analysed.and_then(|a| r.get(a)).cloned().unwrap_or_default(),
+                nvoffset: nvoffset.and_then(|a| r.get(a)).cloned().unwrap_or_default(),
                 path: PathBuf::from(&r[file]),
             })
         })
@@ -140,7 +144,7 @@ pub fn write_csv(path: &Path, rows: &[Row], comma: bool) -> std::io::Result<()> 
     let mut sorted: Vec<&Row> = rows.iter().collect();
     sorted.sort_by_key(|r| r.name.to_lowercase());
     let mut out = String::from("\u{feff}");
-    out.push_str(&["Tisch", "Zeitstempel", "Größe alt (MB)", "Größe neu (MB)", "Eingespart (MB)", "Prozent", "Status", "Analysiert am", "Pfad"].map(q).join(";"));
+    out.push_str(&["Tisch", "Zeitstempel", "Größe alt (MB)", "Größe neu (MB)", "Eingespart (MB)", "Prozent", "Status", "Analysiert am", "NVOffset", "Pfad"].map(q).join(";"));
     out.push_str("\r\n");
     for r in sorted {
         let opt = |v: Option<f64>| v.map(num).unwrap_or_default();
@@ -157,6 +161,7 @@ pub fn write_csv(path: &Path, rows: &[Row], comma: bool) -> std::io::Result<()> 
             percent,
             r.status.clone(),
             r.analysed.clone(),
+            r.nvoffset.clone(),
             r.path.display().to_string(),
         ];
         out.push_str(&fields.iter().map(|f| q(f)).collect::<Vec<_>>().join(";"));
@@ -332,9 +337,11 @@ pub fn analyse(job: AnalyseJob, stop: Arc<AtomicBool>, tx: Sender<Msg>) {
             None => (None, None, format!("Fehler: {}", last_line(&out))),
         };
         let Some(stamp) = file_stamp(table) else { continue };
+        // Keep the mark, unless a new version of the table calls NVOffset again
+        let nvoffset = db.get(*table).filter(|_| !out.contains("Script calls 'NVOffset'")).map(|r| r.nvoffset.clone()).unwrap_or_default();
         db.insert(
             (*table).clone(),
-            Row { name, stamp, old: Some(old), new, saved, status, analysed: Local::now().format(TIME_FORMAT).to_string(), path: (*table).clone() },
+            Row { name, stamp, old: Some(old), new, saved, status, analysed: Local::now().format(TIME_FORMAT).to_string(), nvoffset, path: (*table).clone() },
         );
         let rows: Vec<Row> = db.values().cloned().collect();
         if let Err(e) = write_csv(&csv, &rows, job.comma) {
@@ -469,5 +476,98 @@ pub fn optimize(job: OptimizeJob, stop: Arc<AtomicBool>, tx: Sender<Msg>) {
         v.status = tr(l, "not run", "nicht ausgeführt", "non exécutée").into();
     }
     publish(&view);
+    let _ = tx.send(Msg::Finished);
+}
+
+// ---------------------------------------------------------------------------------------------
+// NVOffset remove
+
+pub struct NvOffsetJob {
+    pub exe: PathBuf,
+    pub dir: PathBuf,
+    pub recurse: bool,
+    pub comma: bool,
+    pub lang: Lang,
+}
+
+pub fn remove_nvoffset(job: NvOffsetJob, stop: Arc<AtomicBool>, tx: Sender<Msg>) {
+    let l = job.lang;
+    let csv = job.dir.join(CSV_NAME);
+    let mut db: HashMap<PathBuf, Row> = read_csv(&csv).into_iter().map(|r| (r.path.clone(), r)).collect();
+    let mut tables = Vec::new();
+    collect_tables(&job.dir, job.recurse, true, &mut tables);
+    // The backups stay as they are
+    tables.retain(|p| !p.file_stem().is_some_and(|s| s.to_string_lossy().to_lowercase().ends_with("(old)")));
+    tables.sort();
+    let args = vec!["--nvoffset-only".to_string(), "--no-color".to_string()];
+    let (mut checked, mut cleaned, mut before, mut errors) = (0, 0, 0, 0);
+    for (i, table) in tables.iter().enumerate() {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let name = table.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let _ = tx.send(Msg::Table(i + 1, tables.len()));
+        let _ = tx.send(Msg::Status(name.clone()));
+        let old_stamp = file_stamp(table);
+        // Not killed by the stop button: a table is either changed completely or not at all
+        let (ok, out, _) = run(&job.exe, &args, table, &AtomicBool::new(false), &tx);
+        checked += 1;
+        let has = |state: &str| out.lines().any(|line| line.starts_with(&format!("NVOffset: {state}")));
+        let mark = if ok && (has("removed") || has("already-removed")) {
+            if has("removed") {
+                cleaned += 1;
+            } else {
+                before += 1;
+            }
+            let done = tr(l, "cleaned", "bereinigt", "nettoyée");
+            if has("sidecar") {
+                format!("{done} ({})", tr(l, "but the .vbs file next to it is used", "aber die .vbs-Datei daneben gilt", "mais le fichier .vbs à côté est utilisé"))
+            } else {
+                done.to_string()
+            }
+        } else if ok {
+            continue;
+        } else {
+            errors += 1;
+            format!("Fehler: {}", last_line(&out))
+        };
+        let size = std::fs::metadata(table).map(|m| m.len() as f64).ok();
+        let new_stamp = file_stamp(table);
+        let row = db.entry(table.clone()).or_insert_with(|| Row {
+            name,
+            // Older than every file: the next analysis includes this table
+            stamp: NaiveDateTime::default(),
+            old: size,
+            new: None,
+            saved: None,
+            status: String::new(),
+            analysed: String::new(),
+            nvoffset: String::new(),
+            path: table.clone(),
+        });
+        // One changed line: an analysis that was up to date still is
+        if Some(row.stamp) == old_stamp {
+            if let Some(s) = new_stamp {
+                row.stamp = s;
+            }
+        }
+        row.nvoffset = mark;
+        let rows: Vec<Row> = db.values().cloned().collect();
+        if let Err(e) = write_csv(&csv, &rows, job.comma) {
+            let _ = tx.send(Msg::Status(format!("{}: {e}", csv.display())));
+            let _ = tx.send(Msg::Finished);
+            return;
+        }
+        let mut view = rows;
+        sort_rows(&mut view);
+        let _ = tx.send(Msg::Rows(view));
+    }
+    let _ = tx.send(Msg::Status(format!(
+        "NVOffset: {checked} {}, {cleaned} {}, {before} {}, {errors} {}",
+        tr(l, "tables checked", "Tische geprüft", "tables vérifiées"),
+        tr(l, "cleaned", "bereinigt", "nettoyées"),
+        tr(l, "were cleaned before", "waren schon bereinigt", "déjà nettoyées"),
+        tr(l, "errors", "Fehler", "erreurs"),
+    )));
     let _ = tx.send(Msg::Finished);
 }

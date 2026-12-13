@@ -34,7 +34,7 @@ impl Item {
     pub fn new(severity: Severity, text: impl Into<String>) -> Self {
         Self { severity, text: text.into(), fix: Vec::new() }
     }
-    fn with_fix(mut self, fix: Vec<Change>) -> Self {
+    pub fn with_fix(mut self, fix: Vec<Change>) -> Self {
         self.fix = fix;
         self
     }
@@ -992,6 +992,28 @@ fn nvoffset_off(script: &[u8]) -> Option<(Vec<u8>, usize)> {
         out.extend_from_slice(line_end);
     }
     (count > 0).then_some((out, count))
+}
+
+/// The state of the script regarding 'NVOffset'
+pub enum NvOffset {
+    Unused,
+    /// Already commented out by VPX Optimizer
+    Removed,
+    /// Number of calls and the change that comments them out
+    Found(usize, Change),
+}
+
+/// Only the 'NVOffset' fix of the audit, for '--nvoffset-only'
+pub fn nvoffset(file: &VpxFile) -> NvOffset {
+    let game_data = file.stream(GD).map(|d| records(d, 0)).unwrap_or_default();
+    let Some(r) = find(&game_data, b"CODE") else { return NvOffset::Unused };
+    if let Some((script, places)) = nvoffset_off(r.data) {
+        let mut bytes = (script.len() as i32).to_le_bytes().to_vec();
+        bytes.extend_from_slice(&script);
+        return NvOffset::Found(places, Change::Patch { stream: GD.to_string(), offset: r.offset - 4, len: 4 + r.data.len(), bytes });
+    }
+    let note = NVOFFSET_NOTE.trim_start().trim_start_matches('\'').trim_start().as_bytes();
+    if r.data.windows(note.len()).any(|w| w == note) { NvOffset::Removed } else { NvOffset::Unused }
 }
 
 /// What a timer Sub does, when it does not change the game

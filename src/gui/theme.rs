@@ -73,6 +73,15 @@ pub fn action_button(ui: &mut egui::Ui, enabled: bool, text: &str) -> bool {
     ui.add_enabled(enabled, button).clicked()
 }
 
+/// A second big button with an explanation shown on hover
+pub fn hinted_action_button(ui: &mut egui::Ui, enabled: bool, text: &str, hint: &str) -> bool {
+    let button = egui::Button::new(RichText::new(text).size(17.0).strong().color(Color32::BLACK))
+        .fill(BUTTON)
+        .corner_radius(CornerRadius::same(10))
+        .min_size(Vec2::new(150.0, 36.0));
+    ui.add_enabled(enabled, button).on_hover_text(hint).clicked()
+}
+
 /// Any other button
 pub fn button(ui: &mut egui::Ui, enabled: bool, text: &str) -> bool {
     ui.add_enabled(enabled, egui::Button::new(RichText::new(text).color(Color32::BLACK)).fill(BUTTON)).clicked()
