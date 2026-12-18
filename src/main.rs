@@ -445,7 +445,7 @@ fn table_fixes<'a>(file: &vpx::VpxFile, items: impl Iterator<Item = &'a Item>) -
     }
     let original_game_data = file.stream(GAME_DATA).ok_or_else(|| tr!("no GameData stream", "kein GameData-Stream", "pas de flux GameData"))?;
     let stored_mac = file.stream(MAC).ok_or_else(|| tr!("no checksum (GameStg/MAC) in the table", "keine Prüfsumme (GameStg/MAC) im Tisch", "pas de somme de contrôle (GameStg/MAC) dans la table"))?;
-    match mac::compute(file, original_game_data) {
+    match mac::compute(file, original_game_data, &HashMap::new()) {
         Some(mac) if mac.as_slice() == stored_mac => {}
         Some(_) => return Err(tr!("the table's checksum cannot be reproduced", "die Prüfsumme des Tischs lässt sich nicht nachvollziehen", "la somme de contrôle de la table ne peut pas être reproduite")),
         None => return Err(tr!("table format too old for the checksum computation (before VPX 10)", "Tischformat zu alt für die Prüfsummen-Berechnung (vor VPX 10)", "format de table trop ancien pour le calcul de la somme de contrôle (avant VPX 10)")),
@@ -490,8 +490,10 @@ fn table_fixes<'a>(file: &vpx::VpxFile, items: impl Iterator<Item = &'a Item>) -
     }
 
     let mut replacements: HashMap<PathBuf, Vec<u8>> = streams.into_iter().map(|(p, d)| (PathBuf::from(p), d)).collect();
-    if let Some(game_data) = replacements.get(Path::new(GAME_DATA)) {
-        let mac = mac::compute(file, game_data).ok_or_else(|| tr!("checksum of the fixed data cannot be computed", "Prüfsumme der korrigierten Daten nicht berechenbar", "impossible de calculer la somme de contrôle des données corrigées"))?;
+    // The hash covers GameData and the collections
+    if replacements.keys().any(|p| p == Path::new(GAME_DATA) || p.to_string_lossy().contains("Collection")) {
+        let game_data = replacements.get(Path::new(GAME_DATA)).map_or(original_game_data, Vec::as_slice);
+        let mac = mac::compute(file, game_data, &replacements).ok_or_else(|| tr!("checksum of the fixed data cannot be computed", "Prüfsumme der korrigierten Daten nicht berechenbar", "impossible de calculer la somme de contrôle des données corrigées"))?;
         replacements.insert(PathBuf::from(MAC), mac.to_vec());
     }
     Ok(TableFixes { replacements, added, applied: true })
@@ -586,7 +588,7 @@ fn main() -> Result<()> {
     let sounds = numbered(&file, "Sound");
     let images = numbered(&file, "Image");
     if args.check_mac {
-        let computed = file.stream(GAME_DATA).and_then(|gd| mac::compute(&file, gd));
+        let computed = file.stream(GAME_DATA).and_then(|gd| mac::compute(&file, gd, &HashMap::new()));
         let hex = |b: &[u8]| b.iter().map(|b| format!("{b:02x}")).collect::<String>();
         println!("{} {}", tr!("stored:  ", "gespeichert:", "enregistrée :"), file.stream(MAC).map(hex).unwrap_or_default());
         println!("{} {}", tr!("computed:", "berechnet:  ", "calculée :   "), computed.map(|m| hex(&m)).unwrap_or_default());
@@ -594,7 +596,7 @@ fn main() -> Result<()> {
     }
     println!("{}", paint(color::DIM, tr!("File format {}.{:02}, {} sounds, {} images", "Dateiformat {}.{:02}, {} Sounds, {} Bilder", "Format de fichier {}.{:02}, {} sons, {} images", version / 100, version % 100, sounds.len(), images.len())));
 
-    let (head, tail) = audit::run(&file, version, &audit::Options { ball_mapping: args.ball_mapping });
+    let (head, tail) = audit::run(&file, version, &audit::Options { ball_mapping: args.ball_mapping, sidecar_script: args.table.with_extension("vbs").exists() });
     let table_fixes = if args.no_table_fixes { Ok(TableFixes::default()) } else { table_fixes(&file, head.iter().chain(&tail)) };
     let (table_fixes, table_fix_problem) = match table_fixes {
         Ok(f) => (f, None),

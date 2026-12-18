@@ -54,11 +54,17 @@ bleiben unverändert. Ein Timer, der nur das FlexDMD-Bild an das DMD von VPX üb
 (`DMDColoredPixels = FlexDMD.DmdColoredPixels`), läuft mit 17 ms (knapp 60-mal pro Sekunde, so oft wie FlexDMD
 zeichnet) statt bei jedem Bild – bei 120 fps spart das die Hälfte dieser Arbeit.
 
+Ein Objekt, das wie eine VBScript-Funktion heißt (z. B. eine Wand `InstR` für die rechte Anleitungskarte), überdeckt
+diese Funktion (`InStr`) in allen Scripts, auch in `core.vbs`: Der Tisch bricht dann mit „Type mismatch“ ab, oft erst
+beim ersten Münzeinwurf. Ein solches Objekt wird umbenannt (`InstRObj`), samt den Verweisen anderer Objekte und der
+Collections. Verwendet das Script das Objekt, ersetzt eine `.vbs`-Datei neben dem Tisch das Script oder ist es eine
+Collection, wird es nur gemeldet.
+
 Ohne automatische Korrektur (auch VPX bietet keine): zu kurze Timer, statische Primitives, die das Script
 anspricht, Textbox-DMDs, `Execute`, VideoCap, fehlendes `vpmInit`.
 
 Ersetzt werden die Streams `GameStg/SoundN` und `GameStg/ImageN` und für die Korrekturen die betroffenen
-`GameStg/GameItemN`, `GameStg/GameData` (bei doppelten Deklarationen auch das Script) und die Prüfsumme `GameStg/MAC` (MD2 wie in VPX). Die Korrekturen werden
+`GameStg/GameItemN`, `GameStg/CollectionN`, `GameStg/GameData` (bei Script-Korrekturen auch das Script) und die Prüfsumme `GameStg/MAC` (MD2 wie in VPX). Die Korrekturen werden
 nur angewendet, wenn sich die gespeicherte Prüfsumme des Tischs exakt nachrechnen lässt; sonst bleiben Tisch und
 Objekte unverändert. Alle anderen Streams bleiben bitgleich. Die Eingabedatei wird nie verändert.
 

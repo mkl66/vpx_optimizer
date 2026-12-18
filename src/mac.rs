@@ -7,6 +7,8 @@
 //! of it. Tables older than that are not supported here (their game items are part of the hash).
 
 use crate::vpx::VpxFile;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 /// RFC 1319 MD2
 pub struct Md2 {
@@ -105,9 +107,10 @@ fn hash_object(md2: &mut Md2, data: &[u8]) -> Option<()> {
     }
 }
 
-/// The MAC of the table, with 'game_data' in place of its GameData stream.
+/// The MAC of the table, with 'game_data' in place of its GameData stream and the collections in
+/// 'replaced' (by stream path) in place of the ones of the file.
 /// None if the table cannot be hashed (too old, or a stream does not parse)
-pub fn compute(file: &VpxFile, game_data: &[u8]) -> Option<[u8; 16]> {
+pub fn compute(file: &VpxFile, game_data: &[u8], replaced: &HashMap<PathBuf, Vec<u8>>) -> Option<[u8; 16]> {
     let version = file.file_version();
     if version < 1000 {
         return None;
@@ -158,7 +161,8 @@ pub fn compute(file: &VpxFile, game_data: &[u8]) -> Option<[u8; 16]> {
         count
     };
     for i in 0..collections {
-        if let Some(d) = file.stream(&format!("/GameStg/Collection{i}")) {
+        let path = format!("/GameStg/Collection{i}");
+        if let Some(d) = replaced.get(Path::new(&path)).map(Vec::as_slice).or_else(|| file.stream(&path)) {
             hash_object(&mut md2, d)?;
         }
     }

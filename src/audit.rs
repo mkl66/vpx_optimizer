@@ -1365,10 +1365,71 @@ pub fn script_changes(before: &[u8], after: &[u8]) -> (Vec<ScriptChange>, Vec<St
     (changes, appended)
 }
 
+/// The functions of VBScript (and its 'Err' object), lower case
+const VBSCRIPT_FUNCTIONS: [&str; 98] = [
+    "abs", "array", "asc", "ascw", "atn", "cbool", "cbyte", "ccur", "cdate", "cdbl", "chr", "chrw", "cint", "clng", "cos", "createobject", "csng", "cstr", "date", "dateadd",
+    "datediff", "datepart", "dateserial", "datevalue", "day", "err", "escape", "eval", "exp", "filter", "fix", "formatcurrency", "formatdatetime", "formatnumber", "formatpercent",
+    "getlocale", "getobject", "getref", "hex", "hour", "inputbox", "instr", "instrrev", "int", "isarray", "isdate", "isempty", "isnull", "isnumeric", "isobject", "join", "lbound",
+    "lcase", "left", "len", "loadpicture", "log", "ltrim", "mid", "minute", "month", "monthname", "msgbox", "now", "oct", "replace", "rgb", "right", "rnd", "round", "rtrim",
+    "second", "setlocale", "sgn", "sin", "space", "split", "sqr", "strcomp", "string", "strreverse", "tan", "time", "timer", "timeserial", "timevalue", "trim", "typename",
+    "ubound", "ucase", "unescape", "vartype", "weekday", "weekdayname", "year", "execute", "executeglobal", "randomize",
+];
+
+/// Whether the script may use the object 'name' (lower case), which has the name of a VBScript
+/// function: the name outside of comments, also in strings (Eval("InstR")), without a '(' after it
+/// (that is a call of the function), or as the start of a Sub name (InstR_Hit)
+fn uses_object(script: &[u8], name: &str) -> bool {
+    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let name = name.as_bytes();
+    let script = &script[..script.iter().position(|&c| c == 0).unwrap_or(script.len())];
+    script_lines(script).into_iter().any(|line| {
+        let code = code_part(split_line_end(line).0).to_ascii_lowercase();
+        (0..code.len()).any(|i| {
+            if !code[i..].starts_with(name) || (i > 0 && ident(code[i - 1])) {
+                return false;
+            }
+            match code.get(i + name.len()) {
+                Some(b'_') => true,
+                Some(&c) if ident(c) => false,
+                _ => code[i + name.len()..].trim_ascii_start().first() != Some(&b'('),
+            }
+        })
+    })
+}
+
+/// The changes that rename a part: its name, and the records of other parts and of collections that
+/// refer to it (a surface, a part group, a member of a collection)
+fn rename_part(file: &VpxFile, part: &str, old: &str, new: &str) -> Vec<Change> {
+    let wide: Vec<u8> = new.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+    let mut changes = Vec::new();
+    for (prefix, start) in [("GameItem", 4), ("Collection", 0)] {
+        for i in 0.. {
+            let path = format!("/GameStg/{prefix}{i}");
+            let Some(stream) = file.stream(&path) else { break };
+            for r in records(stream, start) {
+                // The own name only in the part itself, no texts of text boxes
+                let is_reference = if r.tag == fid(b"NAME") { path == part } else { r.tag != fid(b"TEXT") };
+                // An exact [length][UTF-16 text] record
+                let is_string = r.len == r.data.len() + 8 && r.i32() == Some(r.data.len() as i32 - 4);
+                if is_reference && is_string && r.wide_string().eq_ignore_ascii_case(old) {
+                    let mut bytes = (wide.len() as i32 + 8).to_le_bytes().to_vec();
+                    bytes.extend_from_slice(&r.tag.to_le_bytes());
+                    bytes.extend_from_slice(&(wide.len() as i32).to_le_bytes());
+                    bytes.extend_from_slice(&wide);
+                    changes.push(Change::Patch { stream: path.clone(), offset: r.pos, len: r.len, bytes });
+                }
+            }
+        }
+    }
+    changes
+}
+
 /// Options of the audit
 pub struct Options {
     /// Offer the fix of the legacy ball mapping (it changes how the ball looks)
     pub ball_mapping: bool,
+    /// A script file next to the table replaces the script in the table
+    pub sidecar_script: bool,
 }
 
 const GD: &str = "/GameStg/GameData";
@@ -1657,6 +1718,28 @@ pub fn run(file: &VpxFile, version: i32, options: &Options) -> (Vec<Item>, Vec<I
         );
     }
 
+    // Own check: a part or collection with the name of a VBScript function hides this function in all
+    // scripts, also in core.vbs (a wall 'InstR' hides InStr: "Type mismatch" at the first coin).
+    // Fix: rename the part, when the script surely does not use it
+    for (i, name) in names.iter().enumerate().filter(|(_, n)| VBSCRIPT_FUNCTIONS.contains(&n.as_str())) {
+        let part = parts.get(i);
+        let fix = match part {
+            Some(p) if !script.is_empty() && !options.sidecar_script && !uses_object(script, name) => {
+                let lower = String::from_utf8_lossy(script).to_lowercase();
+                let free = |n: &String| !names.contains(&n.to_lowercase()) && !lower.contains(&n.to_lowercase());
+                let new = std::iter::once(format!("{}Obj", p.name)).chain((2..).map(|k| format!("{}Obj{k}", p.name))).find(free);
+                new.map(|new| rename_part(file, &p.stream, &p.name, &new)).unwrap_or_default()
+            }
+            _ => Vec::new(),
+        };
+        let (what, shown) = part.map_or(("Collection", name.as_str()), |p| ("Part", p.name.as_str()));
+        add(
+            Severity::Error,
+            format!("{what} '{shown}' has the name of a VBScript function and hides it: a script that calls this function (also core.vbs) stops with an error like 'Type mismatch' (check of VPX Optimizer)"),
+            fix,
+        );
+    }
+
     // After the images: backdrop images that are not in the table (fix: no backdrop image)
     let mut tail = Vec::new();
     for (tag, view) in [(b"BIMG", "Desktop"), (b"BIMF", "Cabinet"), (b"BIMS", "Full Single Screen")] {
@@ -1734,6 +1817,48 @@ mod tests {
 #[cfg(test)]
 mod script_tests {
     use super::*;
+
+    #[test]
+    fn object_hides_function() {
+        assert!(!uses_object(b"If InStr(a, \"b\") > 0 Then x = INSTR (c, d) ' InStr\r\nInstrRev = myInstr\r\n", "instr"));
+        assert!(uses_object(b"InstR.Visible = 0\r\n", "instr"));
+        assert!(uses_object(b"Sub InstR_Hit()\r\n", "instr"));
+        assert!(uses_object(b"Eval(\"InstR\").Visible = 0\r\n", "instr"));
+        let mut sorted = VBSCRIPT_FUNCTIONS.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), VBSCRIPT_FUNCTIONS.len());
+    }
+
+    #[test]
+    fn renamed_part() {
+        let text = |tag: &[u8; 4], s: &str| -> Vec<u8> {
+            let wide: Vec<u8> = s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+            [&(wide.len() as i32 + 8).to_le_bytes()[..], tag, &(wide.len() as i32).to_le_bytes(), &wide].concat()
+        };
+        let end = [&4i32.to_le_bytes()[..], b"ENDB"].concat();
+        let light = [&LIGHT.to_le_bytes()[..], &text(b"SURF", "instr"), &text(b"NAME", "L1"), &end].concat();
+        let collection = [&text(b"NAME", "Cards")[..], &text(b"ITEM", "L1"), &text(b"ITEM", "InstR"), &end].concat();
+        let streams = [("/GameStg/GameItem0", timer_stream("InstR")), ("/GameStg/GameItem1", light), ("/GameStg/Collection0", collection)];
+        let file = VpxFile {
+            version: cfb::Version::V4,
+            storages: Vec::new(),
+            root_clsid: [0; 16],
+            streams: streams.iter().map(|(p, d)| (p.into(), d.clone())).collect(),
+        };
+        let changes = rename_part(&file, "/GameStg/GameItem0", "InstR", "InstRObj");
+        assert_eq!(changes.len(), 3);
+        for (c, (path, data)) in changes.iter().zip(&streams) {
+            let Change::Patch { stream, offset, len, bytes } = c else { panic!() };
+            assert_eq!(stream, path);
+            let mut new = data.clone();
+            new.splice(*offset..offset + len, bytes.iter().copied());
+            let start = if path.contains("Item") { 4 } else { 0 };
+            let (old_records, new_records) = (records(data, start), records(&new, start));
+            assert_eq!(old_records.len(), new_records.len());
+            assert_eq!(new_records.iter().filter(|r| r.wide_string() == "InstRObj").count(), 1);
+        }
+    }
 
     #[test]
     fn flexdmd_bitmap_cache() {

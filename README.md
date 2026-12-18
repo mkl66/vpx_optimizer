@@ -53,11 +53,16 @@ unchanged. A timer that only hands the FlexDMD picture to VPX's DMD (`DMDColored
 runs every 17 ms (just under 60 times per second, as often as FlexDMD renders) instead of at every frame – at
 120 fps that saves half of this work.
 
+A part named like a VBScript function (e.g. a wall `InstR` for the right instruction card) hides this function
+(`InStr`) in all scripts, also in `core.vbs`: the table then stops with "Type mismatch", often only at the first coin.
+Such a part is renamed (`InstRObj`), including the references of other parts and collections. If the script uses the
+part, if a `.vbs` file next to the table replaces the script, or if it is a collection, it is only reported.
+
 No automatic fix (VPX offers none either): timers that are too short, static primitives referenced by the
 script, textbox DMDs, `Execute`, VideoCap, missing `vpmInit`.
 
 Replaced are the streams `GameStg/SoundN` and `GameStg/ImageN` and, for the fixes, the affected
-`GameStg/GameItemN`, `GameStg/GameData` (for duplicate declarations also the script) and the checksum
+`GameStg/GameItemN`, `GameStg/CollectionN`, `GameStg/GameData` (for script fixes also the script) and the checksum
 `GameStg/MAC` (MD2 as in VPX). The fixes are only applied if the table's stored checksum can be reproduced
 exactly; otherwise the table and its parts stay unchanged. All other streams stay bit-identical. The input file
 is never modified.
