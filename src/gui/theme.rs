@@ -1,7 +1,7 @@
 //! Colors and colored widgets: the look of VPX Optimizer (dark brushed metal, pinball colors),
 //! a light look (light brushed metal, darker pinball colors), or blue or green anodized metal, chosen at the top right.
 
-use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke, Vec2, epaint::Mesh};
+use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, RichText, Shape, Stroke, Vec2, epaint::Mesh, vec2};
 use crate::batch::{Lang, tr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -257,18 +257,158 @@ pub fn apply(ctx: &egui::Context, look: Look) {
     });
 }
 
+/// Height of every button
+const BUTTON_HEIGHT: f32 = 30.0;
+
+/// The outline of a rounded rectangle, clockwise from the top left
+fn rounded_points(rect: Rect, r: f32) -> Vec<Pos2> {
+    use std::f32::consts::{FRAC_PI_2, PI};
+    const SEGMENTS: usize = 6;
+    let corners = [
+        (rect.left_top() + vec2(r, r), PI),
+        (rect.right_top() + vec2(-r, r), PI * 1.5),
+        (rect.right_bottom() + vec2(-r, -r), 0.0),
+        (rect.left_bottom() + vec2(r, -r), FRAC_PI_2),
+    ];
+    let mut points = Vec::with_capacity(4 * (SEGMENTS + 1));
+    for (center, start) in corners {
+        for i in 0..=SEGMENTS {
+            points.push(center + Vec2::angled(start + FRAC_PI_2 * i as f32 / SEGMENTS as f32) * r);
+        }
+    }
+    points
+}
+
+/// Fills a rounded rectangle with a gradient from 'top' to 'bottom'
+fn gradient(painter: &egui::Painter, rect: Rect, r: f32, top: Color32, bottom: Color32) {
+    let points = rounded_points(rect, r);
+    let n = points.len() as u32;
+    let mut mesh = Mesh::default();
+    mesh.colored_vertex(rect.center(), top.lerp_to_gamma(bottom, 0.5));
+    for p in &points {
+        mesh.colored_vertex(*p, top.lerp_to_gamma(bottom, ((p.y - rect.top()) / rect.height()).clamp(0.0, 1.0)));
+    }
+    for i in 0..n {
+        mesh.add_triangle(0, i + 1, (i + 1) % n + 1);
+    }
+    painter.add(Shape::mesh(mesh));
+}
+
+/// What a button shows
+enum Face<'a> {
+    Text(&'a str),
+    Folder,
+}
+
+/// The one look of all buttons: a raised key with light from the top, pressed in while the mouse is down or when selected
+fn key(ui: &mut egui::Ui, enabled: bool, selected: bool, face: Face, min_width: f32) -> egui::Response {
+    ui.add_enabled_ui(enabled, |ui| {
+        let font = egui::FontId::proportional(15.0);
+        let galley = match face {
+            Face::Text(text) => Some(ui.painter().layout_no_wrap(text.into(), font, Color32::BLACK)),
+            Face::Folder => None,
+        };
+        let width = galley.as_ref().map_or(BUTTON_HEIGHT + 10.0, |g| g.size().x + 24.0).max(min_width);
+        let (rect, response) = ui.allocate_exact_size(Vec2::new(width, BUTTON_HEIGHT), egui::Sense::click());
+        let on = ui.is_enabled();
+        let down = on && (selected || response.is_pointer_button_down_on());
+        let hover = on && response.hovered();
+        let painter = ui.painter();
+        let (white, black) = (Color32::WHITE, Color32::BLACK);
+        let mut face_color = button_color();
+        if hover {
+            face_color = face_color.lerp_to_gamma(white, 0.15);
+        }
+        if !on {
+            face_color = face_color.lerp_to_gamma(pal().field, 0.65);
+        }
+        let radius = 9.0;
+        let body = if down { rect.translate(vec2(0.0, 1.0)) } else { rect.translate(vec2(0.0, -1.0)) };
+        if !down {
+            // the key stands on the metal and throws a shadow
+            let shadow = if get() == Look::Light { 70 } else { 150 };
+            gradient(painter, rect.translate(vec2(0.0, 2.5)).expand2(vec2(-0.5, 0.0)), radius, Color32::from_black_alpha(shadow / 2), Color32::from_black_alpha(shadow));
+        }
+        let (top, bottom) = if down {
+            (face_color.lerp_to_gamma(black, 0.38), face_color.lerp_to_gamma(black, 0.08))
+        } else {
+            (face_color.lerp_to_gamma(white, 0.55), face_color.lerp_to_gamma(black, 0.28))
+        };
+        gradient(painter, body, radius, top, bottom);
+        let outline = face_color.lerp_to_gamma(black, 0.7);
+        painter.add(Shape::closed_line(rounded_points(body, radius), Stroke::new(1.0, outline)));
+        let inner = body.shrink(1.0);
+        if down {
+            // the shadow of the upper edge falls into the key
+            painter.line_segment([inner.left_top() + vec2(radius * 0.7, 0.0), inner.right_top() + vec2(-radius * 0.7, 0.0)], Stroke::new(1.5, Color32::from_black_alpha(110)));
+        } else {
+            painter.line_segment([inner.left_top() + vec2(radius * 0.7, 0.5), inner.right_top() + vec2(-radius * 0.7, 0.5)], Stroke::new(1.0, Color32::from_white_alpha(170)));
+        }
+        let ink = if on { black } else { black.gamma_multiply(0.45) };
+        let center = body.center() + if down { vec2(0.0, 0.5) } else { Vec2::ZERO };
+        match galley {
+            Some(g) => {
+                // the built-in font has no bold face, so the text is drawn twice, slightly shifted
+                let at = center - g.size() / 2.0;
+                painter.galley(at, g.clone(), ink);
+                painter.galley(at + vec2(0.6, 0.0), g, ink);
+            }
+            None => folder(painter, center, ink),
+        }
+        response
+    })
+    .inner
+}
+
+/// An open folder, drawn as shapes (the built-in fonts have no such symbol)
+fn folder(painter: &egui::Painter, center: Pos2, ink: Color32) {
+    let back = Rect::from_center_size(center + vec2(0.0, -1.0), vec2(16.0, 11.0));
+    painter.rect_filled(Rect::from_min_size(back.left_top() + vec2(0.0, -2.0), vec2(7.0, 3.0)), 1.5, ink.gamma_multiply(0.85));
+    painter.rect_filled(back, 1.5, ink.gamma_multiply(0.85));
+    let front = [
+        back.left_bottom() + vec2(2.0, 0.0),
+        back.left_bottom() + vec2(4.0, -6.0),
+        back.right_bottom() + vec2(2.0, -6.0),
+        back.right_bottom(),
+    ];
+    painter.add(Shape::convex_polygon(front.to_vec(), ink, Stroke::NONE));
+}
+
 /// The big (stop) button
 pub fn action_button(ui: &mut egui::Ui, enabled: bool, text: &str) -> bool {
-    let button = egui::Button::new(RichText::new(text).size(15.0).strong().color(Color32::BLACK))
-        .fill(button_color())
-        .corner_radius(CornerRadius::same(10))
-        .min_size(Vec2::new(110.0, 30.0));
-    ui.add_enabled(enabled, button).clicked()
+    key(ui, enabled, false, Face::Text(text), 110.0).clicked()
+}
+
+/// A second big button with an explanation shown on hover
+pub fn hinted_action_button(ui: &mut egui::Ui, enabled: bool, text: &str, hint: &str) -> bool {
+    key(ui, enabled, false, Face::Text(text), 110.0).on_hover_text(hint).on_disabled_hover_text(hint).clicked()
 }
 
 /// Any other button
 pub fn button(ui: &mut egui::Ui, enabled: bool, text: &str) -> bool {
-    ui.add_enabled(enabled, egui::Button::new(RichText::new(text).color(Color32::BLACK)).fill(button_color())).clicked()
+    key(ui, enabled, false, Face::Text(text), 30.0).clicked()
+}
+
+/// A tab: pressed in while it is the selected one
+pub fn tab_button(ui: &mut egui::Ui, selected: bool, text: &str) -> bool {
+    key(ui, true, selected, Face::Text(text), 120.0).clicked()
+}
+
+/// The button that opens a file or folder dialog
+pub fn folder_button(ui: &mut egui::Ui, enabled: bool, hint: &str) -> bool {
+    key(ui, enabled, false, Face::Folder, 0.0).on_hover_text(hint).clicked()
+}
+
+/// A groove engraved into the metal: dark on its upper edge, lit on the lower one
+pub fn groove(ui: &mut egui::Ui) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 5.0), egui::Sense::hover());
+    let painter = ui.painter();
+    let light = get() == Look::Light;
+    let (dark, lit) = if light { (Color32::from_black_alpha(95), Color32::from_white_alpha(230)) } else { (Color32::from_black_alpha(200), Color32::from_white_alpha(80)) };
+    let x = rect.x_range();
+    let y = rect.top() + 1.0;
+    painter.rect_filled(Rect::from_x_y_ranges(x, y..=y + 2.0), 1.0, dark);
+    painter.rect_filled(Rect::from_x_y_ranges(x, y + 2.0..=y + 3.2), 0.5, lit);
 }
 
 /// A colored frame around a group
@@ -285,24 +425,6 @@ pub fn card<R>(ui: &mut egui::Ui, color: Color32, add: impl FnOnce(&mut egui::Ui
         .inner
 }
 
-/// A thin line running through the colors of the logo
-pub fn rainbow_line(ui: &mut egui::Ui) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 3.0), egui::Sense::hover());
-    let colors = [cyan(), button_color(), yellow(), orange(), pink()];
-    let mut mesh = Mesh::default();
-    for (i, c) in colors.iter().enumerate() {
-        let x = rect.left() + rect.width() * i as f32 / (colors.len() - 1) as f32;
-        mesh.colored_vertex(egui::pos2(x, rect.top()), *c);
-        mesh.colored_vertex(egui::pos2(x, rect.bottom()), *c);
-    }
-    for i in 0..colors.len() as u32 - 1 {
-        let a = i * 2;
-        mesh.add_triangle(a, a + 1, a + 2);
-        mesh.add_triangle(a + 1, a + 3, a + 2);
-    }
-    ui.painter().add(egui::Shape::mesh(mesh));
-}
-
 /// The program name, bold and cyan (the built-in font has no bold face, so it is drawn several times, slightly shifted)
 pub fn title(ui: &mut egui::Ui, text: &str) {
     let galley = ui.painter().layout_no_wrap(text.into(), egui::FontId::proportional(30.0), cyan());
@@ -312,28 +434,6 @@ pub fn title(ui: &mut egui::Ui, text: &str) {
             ui.painter().galley(rect.min + Vec2::new(dx, dy), galley.clone(), cyan());
         }
     }
-}
-
-/// A tab: filled when selected, else only outlined
-pub fn tab_button(ui: &mut egui::Ui, selected: bool, text: &str) -> bool {
-    // on the light look the pale green button color would not be readable on the field color
-    let outline = if get() == Look::Light { strong() } else { button_color() };
-    let label = RichText::new(text).size(15.0).strong().color(if selected { Color32::BLACK } else { outline });
-    let button = egui::Button::new(label)
-        .fill(if selected { button_color() } else { pal().field })
-        .stroke(Stroke::new(1.5, button_color()))
-        .corner_radius(CornerRadius::same(14))
-        .min_size(Vec2::new(120.0, 30.0));
-    ui.add(button).clicked()
-}
-
-/// A second big button with an explanation shown on hover
-pub fn hinted_action_button(ui: &mut egui::Ui, enabled: bool, text: &str, hint: &str) -> bool {
-    let button = egui::Button::new(RichText::new(text).size(17.0).strong().color(Color32::BLACK))
-        .fill(button_color())
-        .corner_radius(CornerRadius::same(10))
-        .min_size(Vec2::new(150.0, 36.0));
-    ui.add_enabled(enabled, button).on_hover_text(hint).clicked()
 }
 
 /// A summary figure: small caption over a big colored value, in a colored frame

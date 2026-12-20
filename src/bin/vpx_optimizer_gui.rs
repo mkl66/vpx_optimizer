@@ -417,7 +417,7 @@ impl App {
             let running = self.running;
             let width = (ui.available_width() - 110.0).max(100.0);
             ui.add_enabled(!running, egui::TextEdit::singleline(&mut self.path).desired_width(width));
-            if theme::button(ui, !running, tr(l, "Browse ...", "Wählen ...", "Parcourir ...")) {
+            if theme::folder_button(ui, !running, tr(l, "Browse ...", "Wählen ...", "Parcourir ...")) {
                 if let Some(p) = self.pick_folder(&self.path) {
                     self.path = p;
                 }
@@ -780,6 +780,7 @@ impl eframe::App for App {
                     }
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().interact_size.y = 30.0;
                     egui::ComboBox::from_id_salt("lang")
                         .selected_text(match self.lang {
                             Lang::English => "English",
@@ -804,7 +805,7 @@ impl eframe::App for App {
                     }
                 });
             });
-            theme::rainbow_line(ui);
+            theme::groove(ui);
             ui.add_space(4.0);
             if self.tab != Tab::Tables {
                 self.folder_row(ui);
