@@ -137,5 +137,7 @@ Die Oberfläche hat drei Reiter; die ersten beiden ersetzen die PowerShell-Scrip
   liegt, auf Wunsch mit Backup (`(old).vpx`) und Überschreiben vorhandener `(optimized).vpx`.
 - **Einzelne Tische:** die Optionen des Kommandozeilenprogramms für gewählte Dateien.
 
-Das Verzeichnis (oben einmal gewählt, für Analyse und Optimierung), die Schwelle, die Optionen und die Sprache merkt sich das Programm (`gui.ini` im
+Das Verzeichnis (oben einmal gewählt, für Analyse und Optimierung), die Schwelle, die Optionen, die Sprache und das Aussehen merkt sich das Programm (`gui.ini` im
 Konfigurationsordner des Benutzers).
+
+Das Aussehen wählt man oben rechts: dunkles oder helles gebürstetes Aluminium oder blau bzw. grün eloxiertes Aluminium, mit einer Schraube in jeder Ecke des Fensters (wie beim VPX Migrator).

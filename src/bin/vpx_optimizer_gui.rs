@@ -8,6 +8,8 @@
 
 #[path = "../gui/batch.rs"]
 mod batch;
+#[path = "../gui/metal.rs"]
+mod metal;
 #[path = "../gui/theme.rs"]
 mod theme;
 
@@ -30,6 +32,7 @@ enum Tab {
 
 struct App {
     lang: Lang,
+    look: theme::Look,
     tab: Tab,
     // options shared by all tabs
     no_sounds: bool,
@@ -66,6 +69,7 @@ struct App {
     rx: Option<Receiver<Msg>>,
     saved_config: String,
     logo: Option<egui::TextureHandle>,
+    metal: Option<metal::Metal>,
 }
 
 fn config_file() -> Option<PathBuf> {
@@ -78,7 +82,7 @@ fn config_file() -> Option<PathBuf> {
 }
 
 impl App {
-    fn new() -> Self {
+    fn new(ctx: &egui::Context) -> Self {
         let default_lang = match std::env::var("LANG").unwrap_or_default().to_lowercase() {
             l if l.starts_with("de") => Lang::German,
             l if l.starts_with("fr") => Lang::French,
@@ -88,6 +92,7 @@ impl App {
         };
         let mut app = Self {
             lang: default_lang,
+            look: theme::Look::Dark,
             tab: Tab::Tables,
             no_sounds: false,
             no_images: false,
@@ -118,10 +123,12 @@ impl App {
             rx: None,
             saved_config: String::new(),
             logo: None,
+            metal: None,
         };
         if let Some(text) = config_file().and_then(|f| std::fs::read_to_string(f).ok()) {
             app.apply_config(&text);
         }
+        theme::apply(ctx, app.look);
         app.saved_config = app.config_text();
         app
     }
@@ -141,6 +148,7 @@ impl App {
         };
         [
             format!("lang={lang}"),
+            format!("look={}", self.look.code()),
             format!("tab={tab}"),
             format!("path={}", self.path),
             format!("analyse_recurse={}", b(self.a_recurse)),
@@ -172,6 +180,7 @@ impl App {
                         _ => Lang::English,
                     }
                 }
+                "look" => self.look = theme::Look::from_code(v).unwrap_or(self.look),
                 "tab" => {
                     self.tab = match v {
                         "1" => Tab::Analyse,
@@ -374,8 +383,8 @@ impl App {
                     self.stop.store(true, Ordering::Relaxed);
                 }
                 ui.spinner();
-                ui.label(RichText::new(&self.status).strong().color(theme::YELLOW));
-                ui.label(RichText::new(&self.progress).color(theme::GRAY));
+                ui.label(RichText::new(&self.status).strong().color(theme::yellow()));
+                ui.label(RichText::new(&self.progress).color(theme::gray()));
             } else {
                 if theme::action_button(ui, can_start, label) {
                     start(self);
@@ -390,21 +399,21 @@ impl App {
                         self.start_nvoffset();
                     }
                 }
-                ui.label(RichText::new(&self.status).color(theme::YELLOW));
+                ui.label(RichText::new(&self.status).color(theme::yellow()));
             }
         });
         let (n, m) = self.table_no;
         if self.running && m > 0 {
             // The tables finished before the current one
             let done = (n - 1) as f32 / m as f32;
-            ui.add(egui::ProgressBar::new(done).fill(theme::TEAL).text(RichText::new(format!("{n}/{m}")).strong().color(egui::Color32::BLACK)));
+            ui.add(egui::ProgressBar::new(done).fill(theme::teal()).text(RichText::new(format!("{n}/{m}")).strong().color(egui::Color32::BLACK)));
         }
     }
 
     fn folder_row(&mut self, ui: &mut egui::Ui) {
         let l = self.lang;
         ui.horizontal(|ui| {
-            ui.label(RichText::new(tr(l, "Folder:", "Verzeichnis:", "Dossier :")).strong().color(theme::YELLOW));
+            ui.label(RichText::new(tr(l, "Folder:", "Verzeichnis:", "Dossier :")).strong().color(theme::yellow()));
             let running = self.running;
             let width = (ui.available_width() - 110.0).max(100.0);
             ui.add_enabled(!running, egui::TextEdit::singleline(&mut self.path).desired_width(width));
@@ -450,7 +459,7 @@ impl App {
         if let Some(i) = remove {
             self.tables.remove(i);
         }
-        theme::card(ui, theme::PINK, |ui| {
+        theme::card(ui, theme::pink(), |ui| {
         ui.add_enabled_ui(!self.running, |ui| {
             ui.checkbox(&mut self.analyse_only, tr(l, "Analysis only (write nothing)", "Nur analysieren (nichts schreiben)", "Analyse seule (ne rien écrire)"));
             ui.add_enabled(
@@ -477,7 +486,7 @@ impl App {
 
     fn analyse_tab(&mut self, ui: &mut egui::Ui) {
         let l = self.lang;
-        theme::card(ui, theme::CYAN, |ui| {
+        theme::card(ui, theme::cyan(), |ui| {
         ui.add_enabled_ui(!self.running, |ui| {
             ui.checkbox(&mut self.a_recurse, tr(l, "Include subfolders", "Unterverzeichnisse einbeziehen", "Inclure les sous-dossiers"));
             ui.checkbox(&mut self.a_include_optimized, tr(l, "Also analyse '(old)' and '(optimized)' files", "Auch '(old)'- und '(optimized)'-Dateien analysieren", "Analyser aussi les fichiers '(old)' et '(optimized)'"));
@@ -501,13 +510,13 @@ impl App {
             let failed = self.rows.iter().filter(|r| r.status.starts_with("Fehler")).count();
             let pct_text = format!("{pct:.1} %");
             ui.horizontal_wrapped(|ui| {
-                theme::chip(ui, self.t("Tables", "Tische", "Tables"), &ok.len().to_string(), theme::TEAL);
-                theme::chip(ui, self.t("Size", "Größe", "Taille"), &self.size(Some(old)), theme::CYAN);
-                theme::chip(ui, self.t("Optimized", "Optimiert", "Optimisé"), &self.size(Some(new)), theme::PINK);
-                theme::chip(ui, self.t("Saved", "Eingespart", "Économie"), &self.size(Some(saved)), theme::GREEN);
-                theme::chip(ui, "%", &if self.comma() { pct_text.replace('.', ",") } else { pct_text }, theme::YELLOW);
+                theme::chip(ui, self.t("Tables", "Tische", "Tables"), &ok.len().to_string(), theme::teal());
+                theme::chip(ui, self.t("Size", "Größe", "Taille"), &self.size(Some(old)), theme::cyan());
+                theme::chip(ui, self.t("Optimized", "Optimiert", "Optimisé"), &self.size(Some(new)), theme::pink());
+                theme::chip(ui, self.t("Saved", "Eingespart", "Économie"), &self.size(Some(saved)), theme::green());
+                theme::chip(ui, "%", &if self.comma() { pct_text.replace('.', ",") } else { pct_text }, theme::yellow());
                 if failed > 0 {
-                    theme::chip(ui, self.t("Errors", "Fehler", "Erreurs"), &failed.to_string(), theme::RED);
+                    theme::chip(ui, self.t("Errors", "Fehler", "Erreurs"), &failed.to_string(), theme::red());
                 }
             });
         }
@@ -515,15 +524,15 @@ impl App {
         egui::ScrollArea::both().id_salt("rows").auto_shrink([false, false]).show(ui, |ui| {
             egui::Grid::new("rows_grid").striped(true).num_columns(8).spacing([16.0, 5.0]).show(ui, |ui| {
                 for h in headers {
-                    ui.label(RichText::new(h).strong().color(theme::TEAL));
+                    ui.label(RichText::new(h).strong().color(theme::teal()));
                 }
                 ui.end_row();
                 for r in &self.rows {
                     let color = theme::saving_color(r.saved.unwrap_or(0.0));
-                    ui.label(RichText::new(&r.name).color(egui::Color32::WHITE));
-                    ui.label(RichText::new(r.stamp.format("%d.%m.%Y %H:%M").to_string()).color(theme::GRAY));
-                    right(ui, RichText::new(self.size(r.old)).color(theme::CYAN));
-                    right(ui, RichText::new(self.size(r.new)).color(theme::PINK));
+                    ui.label(RichText::new(&r.name).color(theme::strong()));
+                    ui.label(RichText::new(r.stamp.format("%d.%m.%Y %H:%M").to_string()).color(theme::gray()));
+                    right(ui, RichText::new(self.size(r.old)).color(theme::cyan()));
+                    right(ui, RichText::new(self.size(r.new)).color(theme::pink()));
                     right(ui, RichText::new(self.size(r.saved)).strong().color(color));
                     match (r.saved, r.old) {
                         (Some(s), Some(o)) if o > 0.0 => {
@@ -534,9 +543,9 @@ impl App {
                             ui.label("-");
                         }
                     }
-                    let status = if r.status == "OK" { theme::GREEN } else { theme::RED };
+                    let status = if r.status == "OK" { theme::green() } else { theme::red() };
                     ui.label(RichText::new(&r.status).color(status));
-                    let mark = if r.nvoffset.starts_with("Fehler") { theme::RED } else { theme::GREEN };
+                    let mark = if r.nvoffset.starts_with("Fehler") { theme::red() } else { theme::green() };
                     ui.label(RichText::new(&r.nvoffset).color(mark));
                     ui.end_row();
                 }
@@ -546,7 +555,7 @@ impl App {
 
     fn optimize_tab(&mut self, ui: &mut egui::Ui) {
         let l = self.lang;
-        theme::card(ui, theme::ORANGE, |ui| {
+        theme::card(ui, theme::orange(), |ui| {
         ui.add_enabled_ui(!self.running, |ui| {
             ui.horizontal(|ui| {
                 ui.label(tr(l, "Optimize tables that save more than", "Tische optimieren, die mehr einsparen als", "Optimiser les tables qui économisent plus de"));
@@ -575,31 +584,31 @@ impl App {
             let skipped = self.t("skipped", "übersprungen", "ignorée");
             let expected: f64 = self.opt_rows.iter().filter(|r| !r.status.starts_with(skipped)).map(|r| r.expected).sum();
             ui.horizontal_wrapped(|ui| {
-                theme::chip(ui, self.t("Optimized", "Optimiert", "Optimisées"), &done.len().to_string(), theme::TEAL);
-                theme::chip(ui, self.t("Expected", "Erwartet", "Attendu"), &self.size(Some(expected)), theme::CYAN);
-                theme::chip(ui, self.t("Saved", "Eingespart", "Économie"), &self.size(Some(saved)), theme::GREEN);
+                theme::chip(ui, self.t("Optimized", "Optimiert", "Optimisées"), &done.len().to_string(), theme::teal());
+                theme::chip(ui, self.t("Expected", "Erwartet", "Attendu"), &self.size(Some(expected)), theme::cyan());
+                theme::chip(ui, self.t("Saved", "Eingespart", "Économie"), &self.size(Some(saved)), theme::green());
             });
         }
         let headers = [self.t("Table", "Tisch", "Table"), self.t("Expected", "Erwartet", "Attendu"), self.t("Before", "Vorher", "Avant"), self.t("After", "Nachher", "Après"), self.t("Saved", "Eingespart", "Économie"), "Status"];
         egui::ScrollArea::both().id_salt("opt_rows").auto_shrink([false, false]).show(ui, |ui| {
             egui::Grid::new("opt_grid").striped(true).num_columns(6).spacing([16.0, 5.0]).show(ui, |ui| {
                 for h in headers {
-                    ui.label(RichText::new(h).strong().color(theme::TEAL));
+                    ui.label(RichText::new(h).strong().color(theme::teal()));
                 }
                 ui.end_row();
                 for r in &self.opt_rows {
-                    ui.label(RichText::new(&r.name).color(egui::Color32::WHITE));
-                    right(ui, RichText::new(self.size(Some(r.expected))).color(theme::CYAN));
-                    right(ui, RichText::new(self.size(r.before)).color(theme::GRAY));
-                    right(ui, RichText::new(self.size(r.after)).color(theme::PINK));
+                    ui.label(RichText::new(&r.name).color(theme::strong()));
+                    right(ui, RichText::new(self.size(Some(r.expected))).color(theme::cyan()));
+                    right(ui, RichText::new(self.size(r.before)).color(theme::gray()));
+                    right(ui, RichText::new(self.size(r.after)).color(theme::pink()));
                     let saved = r.before.zip(r.after).map(|(b, a)| b - a);
                     right(ui, RichText::new(self.size(saved)).strong().color(theme::saving_color(saved.unwrap_or(0.0))));
                     let color = if r.ok {
-                        theme::GREEN
+                        theme::green()
                     } else if r.status.starts_with(self.t("error", "Fehler", "erreur")) {
-                        theme::RED
+                        theme::red()
                     } else {
-                        theme::YELLOW
+                        theme::yellow()
                     };
                     ui.label(RichText::new(&r.status).color(color));
                     ui.end_row();
@@ -625,17 +634,17 @@ fn right(ui: &mut egui::Ui, text: RichText) {
 fn log_color(line: &str) -> egui::Color32 {
     let t = line.trim_start();
     if t.starts_with("===") {
-        theme::PINK
+        theme::pink()
     } else if t.starts_with(". Error") {
-        theme::RED
+        theme::red()
     } else if t.starts_with(". Warning") {
-        theme::ORANGE
+        theme::orange()
     } else if t.starts_with("=>") || t.ends_with(':') {
-        theme::CYAN
+        theme::cyan()
     } else if t.contains(" -> ") {
-        theme::GREEN
+        theme::green()
     } else {
-        egui::Color32::from_rgb(0xc6, 0xd4, 0xcc)
+        theme::text()
     }
 }
 
@@ -747,18 +756,19 @@ impl eframe::App for App {
             self.rows_for = self.path.clone();
         }
 
-        egui::CentralPanel::default().show(root, |ui| {
+        metal::background(root, &mut self.metal);
+        egui::CentralPanel::default().frame(metal::panel()).show(root, |ui| {
             ui.horizontal(|ui| {
                 let logo = self.logo.get_or_insert_with(|| {
                     let (w, h, data) = theme::logo_rgba();
                     let image = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &data);
                     ui.ctx().load_texture("logo", image, egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)))
                 });
-                ui.image((logo.id(), egui::vec2(56.0, 56.0)));
+                ui.image((logo.id(), egui::vec2(67.0, 67.0)));
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
-                    theme::title(ui);
-                    ui.label(RichText::new(concat!("Version ", env!("CARGO_PKG_VERSION"))).size(11.0).color(theme::GRAY));
+                    theme::title(ui, "VPX Optimizer");
+                    ui.label(RichText::new(concat!("Version ", env!("CARGO_PKG_VERSION"))).size(11.0).color(theme::gray()));
                 });
                 ui.add_space(14.0);
                 ui.add_enabled_ui(!self.running, |ui| {
@@ -781,6 +791,17 @@ impl eframe::App for App {
                             ui.selectable_value(&mut self.lang, Lang::German, "Deutsch");
                             ui.selectable_value(&mut self.lang, Lang::French, "Français");
                         });
+                    // the look: dark, light, blue or green
+                    let mut look = self.look;
+                    egui::ComboBox::from_id_salt("look").selected_text(look.name(self.lang)).show_ui(ui, |ui| {
+                        for choice in theme::Look::ALL {
+                            ui.selectable_value(&mut look, choice, choice.name(self.lang));
+                        }
+                    });
+                    if look != self.look {
+                        self.look = look;
+                        theme::apply(ui.ctx(), look);
+                    }
                 });
             });
             theme::rainbow_line(ui);
@@ -806,7 +827,6 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native("VPX Optimizer", options, Box::new(|cc| {
-        theme::apply(&cc.egui_ctx);
-        Ok(Box::new(App::new()))
+        Ok(Box::new(App::new(&cc.egui_ctx)))
     }))
 }

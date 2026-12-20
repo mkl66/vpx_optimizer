@@ -2,13 +2,13 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1024" height="1024" viewBox="0 0 1024 1024">
   <defs>
     <radialGradient id="radial-gradient-1" cx="512" cy="560" r="540" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#14583a"/>
-      <stop offset="0.55" stop-color="#0a2a1d"/>
-      <stop offset="1" stop-color="#020a06"/>
+      <stop offset="0" stop-color="#1d5380"/>
+      <stop offset="0.55" stop-color="#0f283d"/>
+      <stop offset="1" stop-color="#03090e"/>
     </radialGradient>
     <linearGradient id="linear-gradient-1" x1="24" y1="24" x2="1000" y2="1000" gradientUnits="userSpaceOnUse">
       <stop offset="0" stop-color="#1fe5ff"/>
-      <stop offset="1" stop-color="#7df59b"/>
+      <stop offset="1" stop-color="#b5ffff"/>
     </linearGradient>
     <filter id="filter-1" filterUnits="userSpaceOnUse" x="124" y="846" width="776" height="116" color-interpolation-filters="sRGB"><feGaussianBlur in="SourceGraphic" stdDeviation="8"/></filter>
     <filter id="filter-2" filterUnits="userSpaceOnUse" x="97.5" y="779.5" width="829" height="157" data-vc-blend="multiply" color-interpolation-filters="sRGB"><feGaussianBlur in="SourceAlpha" stdDeviation="7"/><feOffset dx="0" dy="8" result="shadow"/><feFlood flood-color="#000000" flood-opacity="0.005"/><feComposite in2="shadow" operator="in" result="paint"/><feMerge><feMergeNode in="paint"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
@@ -69,10 +69,10 @@
       <stop offset="0.43" stop-color="#6fa3b8"/>
       <stop offset="0.485" stop-color="#eaf8fc"/>
       <stop offset="0.515" stop-color="#050d11"/>
-      <stop offset="0.64" stop-color="#12392d"/>
-      <stop offset="0.82" stop-color="#37c286"/>
-      <stop offset="0.92" stop-color="#16644a"/>
-      <stop offset="1" stop-color="#0a2a1d"/>
+      <stop offset="0.64" stop-color="#1a3c53"/>
+      <stop offset="0.82" stop-color="#50beff"/>
+      <stop offset="0.92" stop-color="#206291"/>
+      <stop offset="1" stop-color="#0f283d"/>
     </linearGradient>
     <radialGradient id="radial-gradient-2" cx="0" cy="0" r="260" gradientTransform="matrix(1 0 0 0.83 512 560)" gradientUnits="userSpaceOnUse">
       <stop offset="0" stop-color="#000000" stop-opacity="0"/>
@@ -146,10 +146,10 @@
     <g filter="url(#filter-8)">
       <ellipse id="Contact_shadow_bottom" data-name="Contact shadow bottom" cx="512" cy="769" rx="140" ry="11" fill="#000000" opacity="0.8"/>
     </g>
-    <path id="Ball" d="M430 352 C340 358 262 440 262 560 C262 680 340 762 430 768 L594 768 C684 762 762 680 762 560 C762 440 684 358 594 352 Z" fill="url(#linear-gradient-9)" stroke="#05100b" stroke-width="2" stroke-miterlimit="10"/>
+    <path id="Ball" d="M430 352 C340 358 262 440 262 560 C262 680 340 762 430 768 L594 768 C684 762 762 680 762 560 C762 440 684 358 594 352 Z" fill="url(#linear-gradient-9)" stroke="#071017" stroke-width="2" stroke-miterlimit="10"/>
     <path id="Ball_edge_darkening" data-name="Ball edge darkening" d="M430 352 C340 358 262 440 262 560 C262 680 340 762 430 768 L594 768 C684 762 762 680 762 560 C762 440 684 358 594 352 Z" fill="url(#radial-gradient-2)"/>
     <g filter="url(#filter-9)">
-      <path id="Horizon_band" data-name="Horizon band" d="M292 566 C362 546 422 592 512 574 C602 556 662 596 732 570 L732 594 C662 620 602 578 512 598 C422 616 362 572 292 590 Z" fill="#04100c" opacity="0.78"/>
+      <path id="Horizon_band" data-name="Horizon band" d="M292 566 C362 546 422 592 512 574 C602 556 662 596 732 570 L732 594 C662 620 602 578 512 598 C422 616 362 572 292 590 Z" fill="#061017" opacity="0.78"/>
     </g>
     <g filter="url(#filter-10)">
       <path id="Reflection_column_left" data-name="Reflection column left" d="M328 430 C306 500 306 640 330 704 C346 640 350 500 328 430 Z" fill="#d4e0e6" opacity="0.5"/>
@@ -164,11 +164,11 @@
       <path id="Point_highlight" data-name="Point highlight" d="M574.258 413.952 C573.587 410.145 580.538 405.737 589.784 404.106 C599.031 402.476 607.07 404.241 607.742 408.048 C608.413 411.855 601.462 416.263 592.216 417.894 C582.969 419.524 574.93 417.759 574.258 413.952 Z" fill="#ffffff" opacity="0.92"/>
     </g>
     <g filter="url(#filter-14)">
-      <ellipse id="Green_bounce_light" data-name="Green bounce light" cx="522" cy="704" rx="118" ry="28" fill="#7df59b" opacity="0.5"/>
+      <ellipse id="Green_bounce_light" data-name="Green bounce light" cx="522" cy="704" rx="118" ry="28" fill="#b5ffff" opacity="0.5"/>
     </g>
     <path id="Ball_rim_light" data-name="Ball rim light" d="M430 352 C340 358 262 440 262 560 C262 680 340 762 430 768 L594 768 C684 762 762 680 762 560 C762 440 684 358 594 352 Z" fill="none" stroke="url(#linear-gradient-10)" stroke-width="5" stroke-miterlimit="10"/>
     <g filter="url(#filter-15)">
-      <ellipse id="Green_bounce_light_2" data-name="Green bounce light 2" cx="522" cy="713" rx="118" ry="23" fill="#b6ffd0" opacity="0.28"/>
+      <ellipse id="Green_bounce_light_2" data-name="Green bounce light 2" cx="522" cy="713" rx="118" ry="23" fill="#ffffff" opacity="0.28"/>
     </g>
     <line id="Thread_1" data-name="Thread 1" x1="478" y1="246" x2="546" y2="236" fill="none" stroke="#0b1114" stroke-width="5" stroke-miterlimit="10" opacity="0.65"/>
     <line id="Thread_2" data-name="Thread 2" x1="478" y1="266" x2="546" y2="256" fill="none" stroke="#0b1114" stroke-width="5" stroke-miterlimit="10" opacity="0.65"/>
