@@ -28,7 +28,7 @@ fn main() {
         }
     }
     let (tx, rx) = channel();
-    let job = batch::OptimizeJob { exe, dir, recurse: false, threshold_mb: threshold, backup: false, force: false, extra: vec![], lang: batch::Lang::German };
+    let job = batch::OptimizeJob { exe, dir, recurse: false, threshold_mb: threshold, backup: false, extra: vec![], lang: batch::Lang::German };
     batch::optimize(job, stop, tx);
     let mut last = Vec::new();
     for m in rx.try_iter() {

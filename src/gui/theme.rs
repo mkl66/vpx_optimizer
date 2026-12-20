@@ -1,7 +1,7 @@
 //! Colors and colored widgets: the look of VPX Optimizer (dark brushed metal, pinball colors),
 //! a light look (light brushed metal, darker pinball colors), or blue or green anodized metal, chosen at the top right.
 
-use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, RichText, Shape, Stroke, Vec2, epaint::Mesh, vec2};
+use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, RichText, Shape, Stroke, Vec2, epaint::Mesh, pos2, vec2};
 use crate::batch::{Lang, tr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -397,6 +397,53 @@ pub fn tab_button(ui: &mut egui::Ui, selected: bool, text: &str) -> bool {
 /// The button that opens a file or folder dialog
 pub fn folder_button(ui: &mut egui::Ui, enabled: bool, hint: &str) -> bool {
     key(ui, enabled, false, Face::Folder, 0.0).on_hover_text(hint).clicked()
+}
+
+/// A toggle switch between two states, each with its label: 'off' on the left, 'on' on the right; the active one is lit
+pub fn toggle(ui: &mut egui::Ui, value: &mut bool, off: &str, on: &str, hint: &str) -> egui::Response {
+    ui.horizontal(|ui| {
+        let label = |ui: &mut egui::Ui, text: &str, active: bool| {
+            let rich = RichText::new(text).color(if active { strong() } else { gray() });
+            ui.label(if active { rich.strong() } else { rich });
+        };
+        label(ui, off, !*value);
+        let (rect, mut response) = ui.allocate_exact_size(Vec2::new(46.0, 24.0), egui::Sense::click());
+        if response.clicked() {
+            *value = !*value;
+            response.mark_changed();
+        }
+        let enabled = ui.is_enabled();
+        let t = ui.ctx().animate_bool_with_time(response.id, *value, 0.12);
+        let painter = ui.painter();
+        // the track is a groove: dark inside, the lit state glows in the color of the buttons
+        let track = rect.shrink2(vec2(0.0, 2.0));
+        let lit = button_color().lerp_to_gamma(Color32::BLACK, 0.35);
+        let inside = pal().field.lerp_to_gamma(lit, t);
+        gradient(painter, track, track.height() / 2.0, inside.lerp_to_gamma(Color32::BLACK, 0.45), inside);
+        painter.add(Shape::closed_line(rounded_points(track, track.height() / 2.0), Stroke::new(1.0, pal().border)));
+        // the knob is a raised disc
+        let radius = track.height() / 2.0 + 1.0;
+        let x = egui::lerp((track.left() + radius - 1.0)..=(track.right() - radius + 1.0), t);
+        let center = pos2(x, track.center().y);
+        let mut face = button_color();
+        if response.hovered() && enabled {
+            face = face.lerp_to_gamma(Color32::WHITE, 0.15);
+        }
+        painter.circle_filled(center + vec2(0.0, 1.5), radius, Color32::from_black_alpha(130));
+        let mut mesh = Mesh::default();
+        mesh.colored_vertex(center, face.lerp_to_gamma(Color32::BLACK, 0.1));
+        const N: u32 = 24;
+        for i in 0..N {
+            let d = Vec2::angled(std::f32::consts::TAU * i as f32 / N as f32);
+            mesh.colored_vertex(center + d * radius, face.lerp_to_gamma(Color32::WHITE, 0.55).lerp_to_gamma(face.lerp_to_gamma(Color32::BLACK, 0.3), d.y * 0.5 + 0.5));
+            mesh.add_triangle(0, i + 1, (i + 1) % N + 1);
+        }
+        painter.add(Shape::mesh(mesh));
+        painter.circle_stroke(center, radius, Stroke::new(1.0, face.lerp_to_gamma(Color32::BLACK, 0.7)));
+        label(ui, on, *value);
+        response.on_hover_text(hint)
+    })
+    .inner
 }
 
 /// A groove engraved into the metal: dark on its upper edge, lit on the lower one

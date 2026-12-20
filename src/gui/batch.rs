@@ -362,7 +362,6 @@ pub struct OptimizeJob {
     pub recurse: bool,
     pub threshold_mb: f64,
     pub backup: bool,
-    pub force: bool,
     pub extra: Vec<String>,
     pub lang: Lang,
 }
@@ -401,8 +400,8 @@ pub fn optimize(job: OptimizeJob, stop: Arc<AtomicBool>, tx: Sender<Msg>) {
             Some(tr(l, "file no longer exists", "Datei nicht mehr vorhanden", "le fichier n'existe plus"))
         } else if file_stamp(&r.path) != Some(r.stamp) {
             Some(tr(l, "file changed since the analysis (analyse again)", "Datei seit der Analyse geändert (Analyse erneut ausführen)", "fichier modifié depuis l'analyse (relancer l'analyse)"))
-        } else if !job.force && sibling(&r.path, " (optimized).vpx").exists() {
-            Some(tr(l, "'(optimized).vpx' already exists (use 'overwrite')", "'(optimized).vpx' existiert bereits ('überschreiben' wählen)", "'(optimized).vpx' existe déjà (choisir 'écraser')"))
+        } else if sibling(&r.path, " (optimized).vpx").exists() {
+            Some(tr(l, "'(optimized).vpx' already exists (delete it first)", "'(optimized).vpx' existiert bereits (zuerst löschen)", "'(optimized).vpx' existe déjà (la supprimer d'abord)"))
         } else if job.backup && sibling(&r.path, " (old).vpx").exists() {
             Some(tr(l, "'(old).vpx' already exists, backup not possible", "'(old).vpx' existiert bereits, Backup nicht möglich", "'(old).vpx' existe déjà, sauvegarde impossible"))
         } else {

@@ -58,7 +58,6 @@ struct App {
     o_recurse: bool,
     o_threshold: String,
     o_backup: bool,
-    o_force: bool,
     opt_rows: Vec<OptRow>,
     // run state
     status: String,
@@ -113,7 +112,6 @@ impl App {
             o_recurse: false,
             o_threshold: "20".into(),
             o_backup: false,
-            o_force: false,
             opt_rows: Vec::new(),
             status: String::new(),
             progress: String::new(),
@@ -156,7 +154,6 @@ impl App {
             format!("optimize_recurse={}", b(self.o_recurse)),
             format!("threshold_mb={}", self.o_threshold),
             format!("optimize_backup={}", b(self.o_backup)),
-            format!("optimize_force={}", b(self.o_force)),
             format!("no_sounds={}", b(self.no_sounds)),
             format!("no_images={}", b(self.no_images)),
             format!("mono_only={}", b(self.mono_only)),
@@ -196,7 +193,6 @@ impl App {
                 "optimize_recurse" => self.o_recurse = on,
                 "threshold_mb" => self.o_threshold = v.into(),
                 "optimize_backup" => self.o_backup = on,
-                "optimize_force" => self.o_force = on,
                 "no_sounds" => self.no_sounds = on,
                 "no_images" => self.no_images = on,
                 "mono_only" => self.mono_only = on,
@@ -323,7 +319,6 @@ impl App {
             recurse: self.o_recurse,
             threshold_mb: threshold,
             backup: self.o_backup,
-            force: self.o_force,
             extra: self.common_args(),
             lang: self.lang,
         };
@@ -563,8 +558,18 @@ impl App {
                 ui.label("MB");
             });
             ui.checkbox(&mut self.o_recurse, tr(l, "Include subfolders", "Unterverzeichnisse einbeziehen", "Inclure les sous-dossiers"));
-            ui.checkbox(&mut self.o_backup, tr(l, "Keep the original as '(old).vpx', optimized table gets the original name", "Original als '(old).vpx' behalten, optimierter Tisch bekommt den Originalnamen", "Garder l'original en '(old).vpx', la table optimisée prend son nom"));
-            ui.checkbox(&mut self.o_force, tr(l, "Overwrite existing '(optimized).vpx' files", "Vorhandene '(optimized).vpx' überschreiben", "Écraser les '(optimized).vpx' existants"));
+            theme::toggle(
+                ui,
+                &mut self.o_backup,
+                tr(l, "No backup", "Kein Backup", "Pas de sauvegarde"),
+                tr(l, "Keep the original as '(old).vpx'", "Original als '(old).vpx' behalten", "Garder l'original en '(old).vpx'"),
+                tr(
+                    l,
+                    "Off: the optimized table is written next to the original as '(optimized).vpx'. On: the original becomes '(old).vpx' and the optimized table gets the original name.",
+                    "Aus: der optimierte Tisch wird als '(optimized).vpx' neben das Original geschrieben. An: das Original wird zu '(old).vpx', der optimierte Tisch bekommt den Originalnamen.",
+                    "Désactivé : la table optimisée est écrite à côté de l'original en '(optimized).vpx'. Activé : l'original devient '(old).vpx' et la table optimisée prend son nom.",
+                ),
+            );
         });
         ui.collapsing(tr(l, "More options", "Weitere Optionen", "Autres options"), |ui| self.option_boxes(ui));
         ui.weak(tr(
