@@ -50,6 +50,8 @@ pub struct Row {
     pub assets: Option<f64>,
     /// Saved in the backglass; None without backglass or option
     pub backglass: Option<f64>,
+    /// Size of the backglass before; part of 'old'. None without backglass or option
+    pub backglass_old: Option<f64>,
     pub path: PathBuf,
 }
 
@@ -128,6 +130,7 @@ pub fn read_csv(path: &Path) -> Vec<Row> {
     let options = col("Optionen");
     let assets = col("Assets (MB)");
     let backglass = col("Backglass (MB)");
+    let backglass_old = col("Backglass alt (MB)");
     rows[1..]
         .iter()
         .filter(|r| r.len() > file && !r[file].is_empty())
@@ -145,6 +148,7 @@ pub fn read_csv(path: &Path) -> Vec<Row> {
                 options: options.and_then(|a| r.get(a)).cloned().unwrap_or_default(),
                 assets: assets.and_then(|a| r.get(a)).and_then(|v| mb_field(v)),
                 backglass: backglass.and_then(|a| r.get(a)).and_then(|v| mb_field(v)),
+                backglass_old: backglass_old.and_then(|a| r.get(a)).and_then(|v| mb_field(v)),
                 path: PathBuf::from(&r[file]),
             })
         })
@@ -160,7 +164,7 @@ pub fn write_csv(path: &Path, rows: &[Row], comma: bool) -> std::io::Result<()> 
     let mut sorted: Vec<&Row> = rows.iter().collect();
     sorted.sort_by_key(|r| r.name.to_lowercase());
     let mut out = String::from("\u{feff}");
-    out.push_str(&["Tisch", "Zeitstempel", "Größe alt (MB)", "Größe neu (MB)", "Eingespart (MB)", "Prozent", "Status", "Analysiert am", "NVOffset", "Pfad", "Optionen", "Assets (MB)", "Backglass (MB)", "VBS"].map(q).join(";"));
+    out.push_str(&["Tisch", "Zeitstempel", "Größe alt (MB)", "Größe neu (MB)", "Eingespart (MB)", "Prozent", "Status", "Analysiert am", "NVOffset", "Pfad", "Optionen", "Assets (MB)", "Backglass (MB)", "VBS", "Backglass alt (MB)"].map(q).join(";"));
     out.push_str("\r\n");
     for r in sorted {
         let opt = |v: Option<f64>| v.map(num).unwrap_or_default();
@@ -183,6 +187,7 @@ pub fn write_csv(path: &Path, rows: &[Row], comma: bool) -> std::io::Result<()> 
             opt(r.assets),
             opt(r.backglass),
             r.vbs.clone(),
+            opt(r.backglass_old),
         ];
         out.push_str(&fields.iter().map(|f| q(f)).collect::<Vec<_>>().join(";"));
         out.push_str("\r\n");
@@ -279,8 +284,8 @@ fn last_line(text: &str) -> String {
 
 /// What the results of an analysis depend on besides the table
 fn options_key(extra: &[String]) -> String {
-    // 'r2': the results also hold the assets and the backglass
-    format!("{} r2 {}", env!("CARGO_PKG_VERSION"), extra.join(" ")).trim().to_string()
+    // 'r3': the results also hold the size of the backglass
+    format!("{} r3 {}", env!("CARGO_PKG_VERSION"), extra.join(" ")).trim().to_string()
 }
 
 fn bytes_of(number: &str, unit: &str) -> Option<f64> {
@@ -380,7 +385,7 @@ pub fn analyse(job: AnalyseJob, stop: Arc<AtomicBool>, tx: Sender<Msg>) {
         let vbs = db.get(*table).filter(|_| !table.with_extension("vbs").exists()).map(|r| r.vbs.clone()).unwrap_or_default();
         db.insert(
             (*table).clone(),
-            Row { name, stamp, old: Some(old), new, saved, status, analysed: Local::now().format(TIME_FORMAT).to_string(), nvoffset, vbs, options: key.clone(), assets: parse_assets(&out).filter(|_| ok), backglass: backglass.filter(|_| ok).map(|(o, n)| (o - n).max(0.0)), path: (*table).clone() },
+            Row { name, stamp, old: Some(old), new, saved, status, analysed: Local::now().format(TIME_FORMAT).to_string(), nvoffset, vbs, options: key.clone(), assets: parse_assets(&out).filter(|_| ok), backglass: backglass.filter(|_| ok).map(|(o, n)| (o - n).max(0.0)), backglass_old: backglass.filter(|_| ok).map(|b| b.0), path: (*table).clone() },
         );
         let rows: Vec<Row> = db.values().cloned().collect();
         if let Err(e) = write_csv(&csv, &rows, job.comma) {
@@ -633,6 +638,7 @@ pub fn fix_scripts(job: ScriptJob, stop: Arc<AtomicBool>, tx: Sender<Msg>) {
             options: String::new(),
             assets: None,
             backglass: None,
+            backglass_old: None,
             path: table.clone(),
         });
         // Only the script changed: an analysis that was up to date still is

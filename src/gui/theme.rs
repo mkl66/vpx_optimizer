@@ -498,6 +498,39 @@ pub fn chip(ui: &mut egui::Ui, caption: &str, value: &str, color: Color32) {
         });
 }
 
+/// A chip with two values below each other (tables above, backglasses below). With 'labels' the
+/// values are named in front of them; a chip without a caption is lower, its rows line up with the others
+pub fn stacked_chip(ui: &mut egui::Ui, caption: &str, labels: Option<[&str; 2]>, values: [&str; 2], color: Color32) {
+    let layout = |text: &str, size: f32, color: Color32| ui.painter().layout_no_wrap(text.to_string(), egui::FontId::proportional(size), color);
+    let top = layout("Ag", 11.0, gray()).size().y + 2.0;
+    let title = (!caption.is_empty()).then(|| layout(caption, 11.0, gray()));
+    let names = labels.map(|l| l.map(|t| layout(t, 13.0, gray())));
+    let numbers = values.map(|v| layout(v, 18.0, color));
+    let row = numbers[0].size().y.max(numbers[1].size().y);
+    let names_width = names.as_ref().map_or(0.0, |n| n[0].size().x.max(n[1].size().x) + 10.0);
+    let block = names_width + numbers[0].size().x.max(numbers[1].size().x);
+    let width = block.max(title.as_ref().map_or(0.0, |t| t.size().x)) + 28.0;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, top + 2.0 * row + 12.0), egui::Sense::hover());
+    let mut frame = rect;
+    if title.is_none() {
+        frame.min.y += top;
+    }
+    let painter = ui.painter();
+    painter.rect(frame, CornerRadius::same(10), pal().card, Stroke::new(1.0, color.gamma_multiply(0.7)), egui::StrokeKind::Inside);
+    if let Some(t) = title {
+        painter.galley(egui::pos2(rect.center().x - t.size().x / 2.0, rect.top() + 6.0), t, gray());
+    }
+    let left = rect.center().x - block / 2.0;
+    for (i, number) in numbers.into_iter().enumerate() {
+        let y = rect.top() + 6.0 + top + i as f32 * row;
+        if let Some(names) = &names {
+            let name = names[i].clone();
+            painter.galley(egui::pos2(left, y + (row - name.size().y) / 2.0), name, gray());
+        }
+        painter.galley(egui::pos2(left + block - number.size().x, y), number, color);
+    }
+}
+
 /// A bar showing 'fraction' (0..1) with the text next to it
 pub fn percent_bar(ui: &mut egui::Ui, fraction: f32, text: &str, color: Color32) {
     ui.horizontal(|ui| {

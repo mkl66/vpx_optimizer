@@ -558,17 +558,30 @@ impl App {
         ui.separator();
 
         let ok: Vec<&Row> = self.rows.iter().filter(|r| r.saved.is_some()).collect();
-        let (old, new, saved): (f64, f64, f64) = ok.iter().fold((0.0, 0.0, 0.0), |a, r| (a.0 + r.old.unwrap_or(0.0), a.1 + r.new.unwrap_or(0.0), a.2 + r.saved.unwrap_or(0.0)));
         if !self.rows.is_empty() {
-            let pct = if old > 0.0 { 100.0 * saved / old } else { 0.0 };
+            // (size before, saved) of the tables without their backglass, and of the backglasses
+            let table = ok.iter().fold((0.0, 0.0), |a, r| (a.0 + r.old.unwrap_or(0.0) - r.backglass_old.unwrap_or(0.0), a.1 + r.saved.unwrap_or(0.0) - r.backglass.unwrap_or(0.0)));
+            let backglass = ok.iter().fold((0.0, 0.0), |a, r| (a.0 + r.backglass_old.unwrap_or(0.0), a.1 + r.backglass.unwrap_or(0.0)));
+            let backglasses = ok.iter().filter(|r| r.backglass_old.is_some()).count();
             let failed = self.rows.iter().filter(|r| r.status.starts_with("Fehler")).count();
-            let pct_text = format!("{pct:.1} %");
-            ui.horizontal_wrapped(|ui| {
-                theme::chip(ui, self.t("Tables", "Tische", "Tables"), &ok.len().to_string(), theme::teal());
-                theme::chip(ui, self.t("Size", "Größe", "Taille"), &self.size(Some(old)), theme::cyan());
-                theme::chip(ui, self.t("Optimized", "Optimiert", "Optimisé"), &self.size(Some(new)), theme::pink());
-                theme::chip(ui, self.t("Saved", "Eingespart", "Économie"), &self.size(Some(saved)), theme::green());
-                theme::chip(ui, "%", &if self.comma() { pct_text.replace('.', ",") } else { pct_text }, theme::yellow());
+            // Without '--directb2s' the analysis does not look at the backglasses
+            let both = [Some(table), (backglasses > 0).then_some(backglass)];
+            let sizes = |value: fn((f64, f64)) -> f64| both.map(|sums| self.size(sums.map(value)));
+            let percent = both.map(|sums| match sums {
+                Some((old, saved)) if old > 0.0 => {
+                    let text = format!("{:.1} %", 100.0 * saved / old);
+                    if self.comma() { text.replace('.', ",") } else { text }
+                }
+                _ => "-".into(),
+            });
+            let chip = |ui: &mut egui::Ui, caption: &str, values: &[String; 2], color| theme::stacked_chip(ui, caption, None, [&values[0], &values[1]], color);
+            ui.horizontal_top(|ui| {
+                let names = [format!("{}:", self.t("Tables", "Tische", "Tables")), self.t("Backglasses:", "Backglasses:", "Backglass :").to_string()];
+                theme::stacked_chip(ui, "", Some([&names[0], &names[1]]), [&ok.len().to_string(), &backglasses.to_string()], theme::teal());
+                chip(ui, self.t("Size", "Größe", "Taille"), &sizes(|s| s.0), theme::cyan());
+                chip(ui, self.t("Optimized", "Optimiert", "Optimisé"), &sizes(|s| s.0 - s.1), theme::pink());
+                chip(ui, self.t("Saved", "Eingespart", "Économie"), &sizes(|s| s.1), theme::green());
+                chip(ui, "%", &percent, theme::yellow());
                 if failed > 0 {
                     theme::chip(ui, self.t("Errors", "Fehler", "Erreurs"), &failed.to_string(), theme::red());
                 }

@@ -9,12 +9,12 @@ fn main() {
     let exe = std::path::PathBuf::from("target/release/vpx_optimizer.exe");
     let stop = Arc::new(AtomicBool::new(false));
     let (tx, rx) = channel();
-    let job = batch::AnalyseJob { exe: exe.clone(), dir: dir.clone(), recurse: false, include_optimized: false, extra: vec![], comma: true, lang: batch::Lang::German };
+    let job = batch::AnalyseJob { exe: exe.clone(), dir: dir.clone(), recurse: false, include_optimized: false, extra: vec!["--directb2s".into()], comma: true, lang: batch::Lang::German };
     batch::analyse(job, stop.clone(), tx);
     for m in rx.try_iter() {
         match m {
             batch::Msg::Status(s) => println!("status: {s}"),
-            batch::Msg::Rows(r) => { println!("rows: {}", r.len()); for x in r { println!("  {} saved {:?} {}", x.name, x.saved.map(|v| v / 1048576.0), x.status); } }
+            batch::Msg::Rows(r) => { println!("rows: {}", r.len()); for x in r { println!("  {} saved {:?} backglass {:?} of {:?} {}", x.name, x.saved.map(|v| v / 1048576.0), x.backglass.map(|v| v / 1048576.0), x.backglass_old.map(|v| v / 1048576.0), x.status); } }
             _ => {}
         }
     }
