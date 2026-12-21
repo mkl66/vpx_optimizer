@@ -59,16 +59,25 @@ const DPNT: u32 = fid(b"DPNT");
 const JPEG: u32 = fid(b"JPEG");
 
 /// One BIFF record: [i32 size][u32 tag][size - 4 bytes]
-struct Record<'a> {
-    tag: u32,
-    data: &'a [u8],
+pub struct Record<'a> {
+    pub tag: u32,
+    pub data: &'a [u8],
     /// Offsets in the stream of the record (its size field) and of its content, and its length
-    pos: usize,
-    offset: usize,
-    len: usize,
+    pub pos: usize,
+    pub offset: usize,
+    pub len: usize,
 }
 
 impl Record<'_> {
+    /// The text of a string record ([length][text], ANSI or UTF-16), and whether it is UTF-16
+    pub fn text(&self) -> Option<(String, bool)> {
+        let length = self.i32()?;
+        if length <= 0 || self.len != self.data.len() + 8 || length as usize != self.data.len() - 4 {
+            return None;
+        }
+        let wide = length % 2 == 0 && self.data[4..].chunks_exact(2).all(|c| c[1] == 0);
+        Some((if wide { self.wide_string() } else { self.string() }, wide))
+    }
     fn f32(&self) -> Option<f32> {
         self.data.get(..4).map(|b| f32::from_le_bytes(b.try_into().unwrap()))
     }
@@ -101,7 +110,7 @@ fn text_from_bytes(b: &[u8]) -> String {
 
 /// The top level records of a BIFF stream starting at 'pos' (sub objects are skipped, the script
 /// and font blobs that do not follow the record format are handled like BiffReader does)
-fn records(data: &[u8], mut pos: usize) -> Vec<Record<'_>> {
+pub fn records(data: &[u8], mut pos: usize) -> Vec<Record<'_>> {
     let mut out = Vec::new();
     let mut depth = 0;
     let read_i32 = |p: usize| data.get(p..p + 4).map(|b| i32::from_le_bytes(b.try_into().unwrap()));

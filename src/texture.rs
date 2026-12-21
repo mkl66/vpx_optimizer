@@ -18,6 +18,9 @@ const DATA: u32 = fid(b"DATA");
 const ENDB: u32 = fid(b"ENDB");
 const LINK: u32 = fid(b"LINK");
 const BITS: u32 = fid(b"BITS");
+const MD5H: u32 = fid(b"MD5H");
+const WDTH: u32 = fid(b"WDTH");
+const HGHT: u32 = fid(b"HGHT");
 
 struct Field {
     tag: u32,
@@ -113,9 +116,41 @@ impl ImageStream {
         self.binary()?.iter().find(|f| f.tag == DATA).map(|f| f.payload.as_slice())
     }
 
+    /// Everything but the name and the path: equal for two images stored twice
+    pub fn content_key(&self) -> Vec<u8> {
+        fn add(fields: &[Field], out: &mut Vec<u8>) {
+            for f in fields.iter().filter(|f| f.tag != NAME && f.tag != PATH) {
+                out.extend_from_slice(&f.tag.to_le_bytes());
+                out.extend_from_slice(&(f.payload.len() as u32).to_le_bytes());
+                out.extend_from_slice(&f.payload);
+                if let Some(children) = &f.children {
+                    add(children, out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        add(&self.fields, &mut out);
+        out
+    }
+
+    /// Stores a new pixel size (for a scaled down image)
+    pub fn set_size(&mut self, width: u32, height: u32) {
+        for f in &mut self.fields {
+            match f.tag {
+                WDTH => f.payload = (width as i32).to_le_bytes().to_vec(),
+                HGHT => f.payload = (height as i32).to_le_bytes().to_vec(),
+                _ => {}
+            }
+        }
+    }
+
     /// The stream with the image file replaced by 'data' stored at 'path'
     pub fn serialize_with(mut self, data: Vec<u8>, path: &[u8]) -> Vec<u8> {
+        let hash = crate::md5::md5(&data).to_vec();
         for f in &mut self.fields {
+            if f.tag == MD5H {
+                f.payload = hash.clone();
+            }
             if f.tag == PATH {
                 f.payload = string_payload(path);
             }
@@ -123,6 +158,7 @@ impl ImageStream {
                 for c in children.iter_mut() {
                     match c.tag {
                         PATH => c.payload = string_payload(path),
+                        MD5H => c.payload = hash.clone(),
                         SIZE => c.payload = (data.len() as i32).to_le_bytes().to_vec(),
                         _ => {}
                     }
@@ -270,6 +306,77 @@ pub fn encode_webp(data: &[u8]) -> Result<Encoded> {
     Ok(Encoded { data: out, lossy_quality: quality })
 }
 
+/// Width and height of an image file
+pub fn dimensions(data: &[u8]) -> Option<(u32, u32)> {
+    if data.starts_with(b"8BPS") {
+        let psd = psd::Psd::from_bytes(data).ok()?;
+        return Some((psd.width(), psd.height()));
+    }
+    image::ImageReader::new(std::io::Cursor::new(data)).with_guessed_format().ok()?.into_dimensions().ok()
+}
+
+/// Scales an image down so that no side is longer than 'max', and encodes it in the format of its
+/// kind: EXR for HDR images, lossy WebP for a lossy source, else lossless WebP.
+/// Returns the file, its extension and the new size.
+pub fn shrink(data: &[u8], hdr: bool, max: u32) -> Result<(Vec<u8>, &'static str, (u32, u32))> {
+    use image::{DynamicImage, imageops::FilterType};
+    let image = decode(data)?;
+    let (w, h) = (image.width(), image.height());
+    let scale = max as f64 / w.max(h) as f64;
+    let (nw, nh) = (((w as f64 * scale).round() as u32).clamp(1, max), ((h as f64 * scale).round() as u32).clamp(1, max));
+    // Colors are weighted by their opacity, else the hidden ones of transparent pixels bleed into the edges
+    let alpha = image.color().has_alpha();
+    let mut pixels = image.to_rgba32f();
+    if alpha {
+        for p in pixels.pixels_mut() {
+            let a = p.0[3];
+            p.0[..3].iter_mut().for_each(|c| *c *= a);
+        }
+    }
+    let mut small = image::imageops::resize(&pixels, nw, nh, FilterType::Lanczos3);
+    if alpha {
+        for p in small.pixels_mut() {
+            let a = p.0[3];
+            p.0[..3].iter_mut().for_each(|c| *c = if a > 0.0 { (*c / a).max(0.0) } else { 0.0 });
+        }
+    }
+    let small = DynamicImage::ImageRgba32F(small);
+    if hdr {
+        let small = if alpha { small } else { DynamicImage::ImageRgb32F(small.to_rgb32f()) };
+        let mut file = std::io::Cursor::new(Vec::new());
+        small.write_to(&mut file, image::ImageFormat::OpenExr).map_err(|e| anyhow!("EXR: {e}"))?;
+        return Ok((encode_exr(&file.into_inner())?, ".exr", (nw, nh)));
+    }
+    let small = if alpha { DynamicImage::ImageRgba8(small.to_rgba8()) } else { DynamicImage::ImageRgb8(small.to_rgb8()) };
+    let quality = if is_jpeg(data) {
+        Some(match estimate_jpeg_quality(data) { 0 => 75, q => q })
+    } else if is_webp(data) && data.windows(4).any(|c| c == b"VP8 ") {
+        Some(90)
+    } else {
+        None
+    };
+    let rgba = small.to_rgba8();
+    let mut config = webp::WebPConfig::new().map_err(|_| anyhow!("libwebp configuration failed"))?;
+    config.method = 4;
+    match quality {
+        Some(q) => config.quality = q as f32,
+        None => {
+            config.lossless = 1;
+            config.quality = 50.0;
+            config.exact = 1;
+        }
+    }
+    let rgb;
+    let encoder = if alpha {
+        webp::Encoder::from_rgba(rgba.as_raw(), nw, nh)
+    } else {
+        rgb = small.to_rgb8();
+        webp::Encoder::from_rgb(rgb.as_raw(), nw, nh)
+    };
+    let out = encoder.encode_advanced(&config).map_err(|e| anyhow!(tr!("WebP encoding failed ({e:?})", "WebP-Kodierung fehlgeschlagen ({e:?})", "échec de l'encodage WebP ({e:?})")))?.to_vec();
+    Ok((out, ".webp", (nw, nh)))
+}
+
 /// TableAudit::EstimateJpegQuality: the libjpeg quality matching the quantization tables, else an estimate (0 if unknown)
 pub fn estimate_jpeg_quality(data: &[u8]) -> i32 {
     const STD: [[i32; 64]; 2] = [
@@ -355,4 +462,23 @@ pub fn estimate_jpeg_quality(data: &[u8]) -> i32 {
     let scale = 100.0 * sum as f32 / std_sum as f32;
     let quality = if scale <= 100.0 { (200.0 - scale) * 0.5 } else { 5000.0 / scale };
     (quality.round() as i32).clamp(1, 100)
+}
+
+#[cfg(test)]
+mod shrink_tests {
+    use super::*;
+
+    #[test]
+    fn images_are_scaled_to_the_limit() {
+        for (hdr, format) in [(false, image::ImageFormat::Png), (true, image::ImageFormat::OpenExr)] {
+            let pixels = image::Rgba32FImage::from_fn(300, 100, |x, _| image::Rgba([x as f32 / 300.0, 0.5, 0.25, 1.0]));
+            let image = image::DynamicImage::ImageRgba32F(pixels);
+            let image = if hdr { image } else { image::DynamicImage::ImageRgba8(image.to_rgba8()) };
+            let mut file = std::io::Cursor::new(Vec::new());
+            image.write_to(&mut file, format).unwrap();
+            let (small, extension, size) = shrink(&file.into_inner(), hdr, 150).unwrap();
+            assert_eq!((extension, size), (if hdr { ".exr" } else { ".webp" }, (150, 50)));
+            assert_eq!(dimensions(&small), Some((150, 50)));
+        }
+    }
 }

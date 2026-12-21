@@ -65,7 +65,7 @@ Replaced are the streams `GameStg/SoundN` and `GameStg/ImageN` and, for the fixe
 `GameStg/GameItemN`, `GameStg/CollectionN`, `GameStg/GameData` (for script fixes also the script) and the checksum
 `GameStg/MAC` (MD2 as in VPX). The fixes are only applied if the table's stored checksum can be reproduced
 exactly; otherwise the table and its parts stay unchanged. All other streams stay bit-identical. The input file
-is never modified.
+is never modified (with `-b` it is renamed).
 
 ## Usage
 
@@ -106,6 +106,44 @@ automatically.
 
 Note: Opus is lossy. A sound that is already lossy (MP3/Vorbis) gets a second compression generation – just
 like with the fix in VPX.
+
+## Further optimizations (all off by default)
+
+```
+vpx_optimizer "Table.vpx" --remove-unused        # remove sounds and images that are not used
+vpx_optimizer "Table.vpx" --merge-duplicates     # store duplicate sounds and images only once
+vpx_optimizer "Table.vpx" --max-texture 4096     # scale down images with a longer side
+vpx_optimizer "Table.vpx" --directb2s            # also compress "Table.directb2s"
+vpx_optimizer "D:\Tables" -r -b                  # every table of the folder (-r: also subfolders)
+vpx_optimizer "Table.vpx" -a --json              # machine readable output
+```
+
+**Test a table after `--remove-unused` or `--merge-duplicates`.** A name counts as used if any record of the table,
+its parts or collections holds it, or if the script (or the `.vbs` file next to the table) contains it or may put it
+together at run time (`"fx_ball" & n`). A name the script gets from somewhere else (e.g. a text file or a shared
+script) cannot be seen. Duplicates (same data and settings) are only merged if the script does not use the name of
+the removed one and all references to it can be redirected, so names that the script plays stay. Nothing is removed
+from a table whose script is protected or whose checksum cannot be reproduced.
+
+`--max-texture` changes the look: large images are scaled down (HDR stays EXR, the others become WebP). Images
+loaded by FlexDMD are left alone.
+
+`--directb2s` compresses the PNG images inside the backglass again without loss (same pixels, still PNG). With `-b`
+the original becomes `Table (old).directb2s`; without `-b` the new file is `Table (optimized).directb2s`.
+
+In the GUI the analysis includes the chosen options (with the backglass, sizes are table plus backglass); the columns *Assets* (size of the unused and duplicate
+assets) and *Backglass* show their share; after a
+change of options or of the program version the tables are analysed again.
+
+**Folder:** `(old)` and `(optimized)` files are skipped, a failing table does not stop the others, and the exit code
+is 1 if any table failed. `-o` needs a single table.
+
+**JSON** (`--json`, instead of the text): `{ "schema": 1, "version", "analyse", "tables": [ ... ] }`. Each table has
+`table`, `status` (`ok` or `error`, then with `error`), `format_version`, `written` (path or null), `findings`
+(`severity`, `text`, `fixable`), `counts`, `sizes` (`sounds`, `images`, `file`: `before`/`after` in bytes), `removed`
+(`kind`, `name`, `bytes`, `merged_into`), `resized` (`name`, `from`, `to`), `directb2s` (null, or `before`, `after`,
+`images`, `smaller`, `written`, or `error`) and `table_fix_problem`. `schema` changes when a field is renamed or
+removed.
 
 ## Building
 

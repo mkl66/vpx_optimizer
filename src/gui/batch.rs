@@ -42,6 +42,12 @@ pub struct Row {
     pub analysed: String,
     /// Set by 'NVOffset remove': cleaned, or why not
     pub nvoffset: String,
+    /// Program version and options of the analysis: with others the table is analysed again
+    pub options: String,
+    /// Size of the unused and duplicate assets; None when they were not looked for
+    pub assets: Option<f64>,
+    /// Saved in the backglass; None without backglass or option
+    pub backglass: Option<f64>,
     pub path: PathBuf,
 }
 
@@ -116,6 +122,9 @@ pub fn read_csv(path: &Path) -> Vec<Row> {
     };
     let analysed = col("Analysiert am");
     let nvoffset = col("NVOffset");
+    let options = col("Optionen");
+    let assets = col("Assets (MB)");
+    let backglass = col("Backglass (MB)");
     rows[1..]
         .iter()
         .filter(|r| r.len() > file && !r[file].is_empty())
@@ -129,6 +138,9 @@ pub fn read_csv(path: &Path) -> Vec<Row> {
                 status: r[status].clone(),
                 analysed: analysed.and_then(|a| r.get(a)).cloned().unwrap_or_default(),
                 nvoffset: nvoffset.and_then(|a| r.get(a)).cloned().unwrap_or_default(),
+                options: options.and_then(|a| r.get(a)).cloned().unwrap_or_default(),
+                assets: assets.and_then(|a| r.get(a)).and_then(|v| mb_field(v)),
+                backglass: backglass.and_then(|a| r.get(a)).and_then(|v| mb_field(v)),
                 path: PathBuf::from(&r[file]),
             })
         })
@@ -144,7 +156,7 @@ pub fn write_csv(path: &Path, rows: &[Row], comma: bool) -> std::io::Result<()> 
     let mut sorted: Vec<&Row> = rows.iter().collect();
     sorted.sort_by_key(|r| r.name.to_lowercase());
     let mut out = String::from("\u{feff}");
-    out.push_str(&["Tisch", "Zeitstempel", "Größe alt (MB)", "Größe neu (MB)", "Eingespart (MB)", "Prozent", "Status", "Analysiert am", "NVOffset", "Pfad"].map(q).join(";"));
+    out.push_str(&["Tisch", "Zeitstempel", "Größe alt (MB)", "Größe neu (MB)", "Eingespart (MB)", "Prozent", "Status", "Analysiert am", "NVOffset", "Pfad", "Optionen", "Assets (MB)", "Backglass (MB)"].map(q).join(";"));
     out.push_str("\r\n");
     for r in sorted {
         let opt = |v: Option<f64>| v.map(num).unwrap_or_default();
@@ -163,6 +175,9 @@ pub fn write_csv(path: &Path, rows: &[Row], comma: bool) -> std::io::Result<()> 
             r.analysed.clone(),
             r.nvoffset.clone(),
             r.path.display().to_string(),
+            r.options.clone(),
+            opt(r.assets),
+            opt(r.backglass),
         ];
         out.push_str(&fields.iter().map(|f| q(f)).collect::<Vec<_>>().join(";"));
         out.push_str("\r\n");
@@ -257,15 +272,29 @@ fn last_line(text: &str) -> String {
     text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string()
 }
 
-/// The sizes of the 'VPX file' line of the optimizer's English output, in bytes
-fn parse_sizes(out: &str) -> Option<(f64, f64)> {
-    let line = out.lines().find(|l| l.trim_start().starts_with("VPX file"))?;
-    let t: Vec<&str> = line.trim_start().trim_start_matches("VPX file").split_whitespace().collect();
-    let size = |n: &str, unit: &str| {
-        let v: f64 = n.parse().ok()?;
-        Some(v * match unit { "GB" => 1024.0 * MB, "MB" => MB, "KB" => 1024.0, _ => 1.0 })
-    };
-    (t.len() >= 5 && t[2] == "->").then(|| Some((size(t[0], t[1])?, size(t[3], t[4])?)))?
+/// What the results of an analysis depend on besides the table
+fn options_key(extra: &[String]) -> String {
+    // 'r2': the results also hold the assets and the backglass
+    format!("{} r2 {}", env!("CARGO_PKG_VERSION"), extra.join(" ")).trim().to_string()
+}
+
+fn bytes_of(number: &str, unit: &str) -> Option<f64> {
+    let v: f64 = number.parse().ok()?;
+    Some(v * match unit { "GB" => 1024.0 * MB, "MB" => MB, "KB" => 1024.0, _ => 1.0 })
+}
+
+/// The size in the heading "Unused and duplicate assets: 12 (3.4 MB)", in bytes
+fn parse_assets(out: &str) -> Option<f64> {
+    let line = out.lines().find(|l| l.starts_with("Unused and duplicate assets:"))?;
+    let (number, unit) = line.rsplit_once('(')?.1.trim_end().strip_suffix(')')?.split_once(' ')?;
+    bytes_of(number, unit)
+}
+
+/// The sizes of the 'VPX file' (or 'directb2s') line of the optimizer's English output, in bytes
+fn parse_sizes(out: &str, title: &str) -> Option<(f64, f64)> {
+    let line = out.lines().find(|l| l.trim_start().starts_with(title))?;
+    let t: Vec<&str> = line.trim_start().trim_start_matches(title).split_whitespace().collect();
+    (t.len() >= 5 && t[2] == "->").then(|| Some((bytes_of(t[0], t[1])?, bytes_of(t[3], t[4])?)))?
 }
 
 pub fn sort_rows(rows: &mut [Row]) {
@@ -301,7 +330,8 @@ pub fn analyse(job: AnalyseJob, stop: Arc<AtomicBool>, tx: Sender<Msg>) {
         let _ = tx.send(Msg::Finished);
         return;
     }
-    let todo: Vec<&PathBuf> = tables.iter().filter(|t| db.get(*t).is_none_or(|e| file_stamp(t).is_some_and(|s| s > e.stamp))).collect();
+    let key = options_key(&job.extra);
+    let todo: Vec<&PathBuf> = tables.iter().filter(|t| db.get(*t).is_none_or(|e| e.options != key || file_stamp(t).is_some_and(|s| s != e.stamp))).collect();
     let new = todo.iter().filter(|t| !db.contains_key(**t)).count();
     let _ = tx.send(Msg::Rows(snapshot(&db)));
     let found = format!(
@@ -328,10 +358,12 @@ pub fn analyse(job: AnalyseJob, stop: Arc<AtomicBool>, tx: Sender<Msg>) {
         if cancelled {
             break;
         }
-        let old = std::fs::metadata(table).map(|m| m.len() as f64).unwrap_or(0.0);
-        let (new, saved, status) = match parse_sizes(&out).filter(|_| ok) {
+        // With '--directb2s' the sizes are those of table and backglass together
+        let backglass = parse_sizes(&out, "directb2s");
+        let old = std::fs::metadata(table).map(|m| m.len() as f64).unwrap_or(0.0) + backglass.map_or(0.0, |b| b.0);
+        let (new, saved, status) = match parse_sizes(&out, "VPX file").filter(|_| ok) {
             Some((o, n)) => {
-                let saved = (o - n).max(0.0);
+                let saved = (o - n).max(0.0) + backglass.map_or(0.0, |(o, n)| (o - n).max(0.0));
                 (Some(old - saved), Some(saved), "OK".to_string())
             }
             None => (None, None, format!("Fehler: {}", last_line(&out))),
@@ -341,7 +373,7 @@ pub fn analyse(job: AnalyseJob, stop: Arc<AtomicBool>, tx: Sender<Msg>) {
         let nvoffset = db.get(*table).filter(|_| !out.contains("Script calls 'NVOffset'")).map(|r| r.nvoffset.clone()).unwrap_or_default();
         db.insert(
             (*table).clone(),
-            Row { name, stamp, old: Some(old), new, saved, status, analysed: Local::now().format(TIME_FORMAT).to_string(), nvoffset, path: (*table).clone() },
+            Row { name, stamp, old: Some(old), new, saved, status, analysed: Local::now().format(TIME_FORMAT).to_string(), nvoffset, options: key.clone(), assets: parse_assets(&out).filter(|_| ok), backglass: backglass.filter(|_| ok).map(|(o, n)| (o - n).max(0.0)), path: (*table).clone() },
         );
         let rows: Vec<Row> = db.values().cloned().collect();
         if let Err(e) = write_csv(&csv, &rows, job.comma) {
@@ -391,9 +423,17 @@ pub fn optimize(job: OptimizeJob, stop: Arc<AtomicBool>, tx: Sender<Msg>) {
         .collect();
     let mut candidates: Vec<(Row, f64)> = Vec::new();
     let mut results: Vec<OptRow> = Vec::new();
+    let key = options_key(&job.extra);
+    let (mut below, mut outdated) = (0, 0);
     for r in rows {
         let saved = r.saved.unwrap_or(0.0);
+        // Its saving was computed with other options or by another version
+        if r.path.exists() && r.options != key {
+            outdated += 1;
+            continue;
+        }
         if r.status != "OK" || r.saved.is_none() || saved <= job.threshold_mb * MB {
+            below += 1;
             continue;
         }
         let reason = if !r.path.exists() {
@@ -425,8 +465,15 @@ pub fn optimize(job: OptimizeJob, stop: Arc<AtomicBool>, tx: Sender<Msg>) {
         let _ = tx.send(Msg::OptRows(all));
     };
     publish(&view);
+    if outdated > 0 {
+        return finish(&format!(
+            "{outdated} {}",
+            tr(l, "tables were analysed with other options or an older version: run the analysis again first.", "Tische wurden mit anderen Optionen oder einer älteren Version analysiert: zuerst die Analyse erneut ausführen.", "tables ont été analysées avec d'autres options ou une ancienne version : relancer d'abord l'analyse.")
+        ));
+    }
+    let summary = format!("{below} {}", tr(l, "tables not above the threshold", "Tische nicht über der Schwelle", "tables pas au-dessus du seuil"));
     if candidates.is_empty() {
-        return finish(tr(l, "No table saves more than the threshold.", "Kein Tisch spart mehr als die Schwelle.", "Aucune table n'économise plus que le seuil."));
+        return finish(&format!("{} ({summary})", tr(l, "No table saves more than the threshold.", "Kein Tisch spart mehr als die Schwelle.", "Aucune table n'économise plus que le seuil.")));
     }
     let mut args = vec!["--no-color".to_string()];
     args.extend(job.extra.iter().cloned());
@@ -443,22 +490,38 @@ pub fn optimize(job: OptimizeJob, stop: Arc<AtomicBool>, tx: Sender<Msg>) {
         publish(&view);
         let out_path = sibling(&r.path, " (optimized).vpx");
         let created_by_us = !out_path.exists();
-        let before = std::fs::metadata(&r.path).map(|m| m.len() as f64).unwrap_or(0.0);
+        let out_backglass = sibling(&r.path, " (optimized).directb2s");
+        let backglass_by_us = !job.backup && !out_backglass.exists();
+        // Table and backglass together, as in the analysis
+        let with_backglass = job.extra.iter().any(|a| a == "--directb2s");
+        let size = |table: &Path, backglass: &Path| {
+            let len = |p: &Path| std::fs::metadata(p).map(|m| m.len() as f64).unwrap_or(0.0);
+            len(table) + if with_backglass { len(backglass) } else { 0.0 }
+        };
+        let in_backglass = r.path.with_extension("directb2s");
+        let before = size(&r.path, &in_backglass);
         let (ok, out, cancelled) = run(&job.exe, &args, &r.path, &stop, &tx);
         if cancelled {
             // Remove what the cancelled run left (the original is unchanged)
             let tmp = r.path.with_file_name(format!("{}.optimizing", r.path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()));
+            let _ = std::fs::remove_file(format!("{}.part", tmp.display()));
             let _ = std::fs::remove_file(tmp);
+            let _ = std::fs::remove_file(format!("{}.part", out_path.display()));
             if !job.backup && created_by_us {
                 let _ = std::fs::remove_file(&out_path);
+            }
+            if backglass_by_us {
+                let _ = std::fs::remove_file(&out_backglass);
             }
             view[i].status = tr(l, "cancelled", "abgebrochen", "annulé").into();
             break;
         }
         let target = if job.backup { r.path.clone() } else { out_path.clone() };
-        let done = ok && target.exists() && (!job.backup || sibling(&r.path, " (old).vpx").exists());
+        // With '-b' the originals are renamed: the table, or only the backglass when the table stays
+        let done = ok && target.exists() && (!job.backup || sibling(&r.path, " (old).vpx").exists() || sibling(&r.path, " (old).directb2s").exists());
         if done {
-            let after = std::fs::metadata(&target).map(|m| m.len() as f64).unwrap_or(0.0);
+            let written = if !job.backup && out_backglass.exists() { &out_backglass } else { &in_backglass };
+            let after = size(&target, written);
             view[i].before = Some(before);
             view[i].after = Some(after);
             view[i].status = tr(l, "optimized", "optimiert", "optimisée").into();
@@ -475,7 +538,7 @@ pub fn optimize(job: OptimizeJob, stop: Arc<AtomicBool>, tx: Sender<Msg>) {
         v.status = tr(l, "not run", "nicht ausgeführt", "non exécutée").into();
     }
     publish(&view);
-    let _ = tx.send(Msg::Finished);
+    finish(&summary);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -542,6 +605,9 @@ pub fn remove_nvoffset(job: NvOffsetJob, stop: Arc<AtomicBool>, tx: Sender<Msg>)
             status: String::new(),
             analysed: String::new(),
             nvoffset: String::new(),
+            options: String::new(),
+            assets: None,
+            backglass: None,
             path: table.clone(),
         });
         // One changed line: an analysis that was up to date still is

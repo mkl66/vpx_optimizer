@@ -66,7 +66,7 @@ anspricht, Textbox-DMDs, `Execute`, VideoCap, fehlendes `vpmInit`.
 Ersetzt werden die Streams `GameStg/SoundN` und `GameStg/ImageN` und für die Korrekturen die betroffenen
 `GameStg/GameItemN`, `GameStg/CollectionN`, `GameStg/GameData` (bei Script-Korrekturen auch das Script) und die Prüfsumme `GameStg/MAC` (MD2 wie in VPX). Die Korrekturen werden
 nur angewendet, wenn sich die gespeicherte Prüfsumme des Tischs exakt nachrechnen lässt; sonst bleiben Tisch und
-Objekte unverändert. Alle anderen Streams bleiben bitgleich. Die Eingabedatei wird nie verändert.
+Objekte unverändert. Alle anderen Streams bleiben bitgleich. Die Eingabedatei wird nie verändert (mit `-b` nur umbenannt).
 
 ## Verwendung
 
@@ -106,6 +106,45 @@ oder Umgebungsvariable `NO_COLOR`; bei Umleitung in eine Datei werden die Farben
 
 Hinweis: Opus ist verlustbehaftet. Ein bereits verlustbehafteter Sound (MP3/Vorbis) bekommt eine zweite
 Kompressionsgeneration – wie beim Fix in VPX.
+
+## Weitere Optimierungen (alle standardmäßig aus)
+
+```
+vpx_optimizer "Tisch.vpx" --remove-unused        # nicht verwendete Sounds und Bilder entfernen
+vpx_optimizer "Tisch.vpx" --merge-duplicates     # doppelte Sounds und Bilder nur einmal speichern
+vpx_optimizer "Tisch.vpx" --max-texture 4096     # Bilder mit längerer Seite verkleinern
+vpx_optimizer "Tisch.vpx" --directb2s            # auch "Tisch.directb2s" komprimieren
+vpx_optimizer "D:\Tische" -r -b                  # alle Tische des Verzeichnisses (-r: auch Unterverzeichnisse)
+vpx_optimizer "Tisch.vpx" -a --json              # maschinenlesbare Ausgabe
+```
+
+**Nach `--remove-unused` oder `--merge-duplicates` den Tisch testen.** Ein Name gilt als verwendet, wenn ihn ein
+Datensatz des Tischs, seiner Objekte oder Collections enthält, oder wenn das Script (oder die `.vbs`-Datei neben dem
+Tisch) ihn enthält oder zur Laufzeit zusammensetzen kann (`"fx_ball" & n`). Holt sich das Script einen Namen von
+woanders (z. B. aus einer Textdatei oder einem gemeinsamen Script), ist das nicht zu erkennen. Doppelte (gleiche Daten
+und Einstellungen) werden nur zusammengeführt, wenn das Script den Namen des entfernten nicht verwendet und sich alle
+Verweise umbiegen lassen; vom Script abgespielte Namen bleiben also. Aus Tischen mit geschütztem Script oder nicht
+nachvollziehbarer Prüfsumme wird nichts entfernt.
+
+`--max-texture` verändert das Aussehen: große Bilder werden verkleinert (HDR bleibt EXR, die übrigen werden WebP).
+Von FlexDMD geladene Bilder bleiben unverändert.
+
+`--directb2s` komprimiert die PNG-Bilder im Backglass verlustfrei neu (gleiche Pixel, weiterhin PNG). Mit `-b` wird
+das Original zu `Tisch (old).directb2s`; ohne `-b` heißt die neue Datei `Tisch (optimized).directb2s`.
+
+In der GUI rechnet die Analyse die gewählten Optionen mit (mit Backglass sind die Größen Tisch plus Backglass); die Spalten *Assets* (Größe der unbenutzten und
+doppelten Assets) und *Backglass* zeigen deren Anteil; nach
+anderen Optionen oder einer anderen Programmversion werden die Tische neu analysiert.
+
+**Verzeichnis:** `(old)`- und `(optimized)`-Dateien werden übersprungen, ein fehlerhafter Tisch hält die anderen nicht
+auf, und der Rückgabewert ist 1, wenn ein Tisch gescheitert ist. `-o` geht nur mit einem einzelnen Tisch.
+
+**JSON** (`--json`, statt des Texts): `{ "schema": 1, "version", "analyse", "tables": [ ... ] }`. Jeder Tisch hat
+`table`, `status` (`ok` oder `error`, dann mit `error`), `format_version`, `written` (Pfad oder null), `findings`
+(`severity`, `text`, `fixable`), `counts`, `sizes` (`sounds`, `images`, `file`: `before`/`after` in Bytes), `removed`
+(`kind`, `name`, `bytes`, `merged_into`), `resized` (`name`, `from`, `to`), `directb2s` (null, oder `before`, `after`,
+`images`, `smaller`, `written`, oder `error`) und `table_fix_problem`. `schema` ändert sich, wenn ein Feld umbenannt
+wird oder wegfällt.
 
 ## Bauen
 

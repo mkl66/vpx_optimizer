@@ -102,6 +102,14 @@ impl SoundStream {
         Ok(Self { name, path, dummy, data, tail, backglass })
     }
 
+    /// Data and settings: equal for two sounds that only differ in name and path
+    pub fn content_key(&self) -> Vec<u8> {
+        let mut key = self.data.clone();
+        key.extend_from_slice(&self.tail);
+        key.extend_from_slice(&(self.data.len() as u64).to_le_bytes());
+        key
+    }
+
     pub fn display_name(&self) -> String {
         String::from_utf8_lossy(&self.name).into_owned()
     }
@@ -472,12 +480,18 @@ pub fn encode_ogg_opus(pcm: &Pcm, channels: usize, bitrate: i32) -> Result<Vec<u
     for f in 0..frames {
         let frame = &pcm.samples[f * src_ch..(f + 1) * src_ch];
         if channels == 1 {
-            mixed.push(frame.iter().sum::<f32>().clamp(-1.0, 1.0));
+            mixed.push(frame.iter().sum::<f32>());
         } else if src_ch == 1 {
             mixed.extend_from_slice(&[frame[0], frame[0]]);
         } else {
             mixed.extend_from_slice(&frame[..2]);
         }
+    }
+    // A sum beyond full scale would clip: the whole sound gets quieter instead
+    let peak = mixed.iter().fold(0f32, |p, v| p.max(v.abs()));
+    if channels == 1 && peak > 1.0 {
+        // a little headroom, as the lossy codec overshoots
+        mixed.iter_mut().for_each(|v| *v *= 0.98 / peak);
     }
     let rate = opus_encode_rate(pcm.rate);
     let pcm_out = resample(&mixed, channels, pcm.rate, rate).with_context(|| tr!("resampling failed", "Resampling fehlgeschlagen", "échec du rééchantillonnage"))?;
@@ -512,17 +526,23 @@ pub fn encode_ogg_opus(pcm: &Pcm, channels: usize, bitrate: i32) -> Result<Vec<u
         let chunk = frame_samples * channels;
         let mut input = vec![0f32; chunk];
         let mut packet = vec![0u8; 8192];
-        let mut granule = lookahead * to48k;
+        // The encoder delays by 'lookahead' samples: as much silence follows, so that the end of the sound
+        // comes out too; the last granule position cuts off what is beyond it
+        let end_granule = (lookahead + (pcm_out.len() / channels) as u64) * to48k;
+        let length = pcm_out.len() + lookahead as usize * channels;
         let mut pos = 0;
-        while pos < pcm_out.len() {
-            let count = chunk.min(pcm_out.len() - pos);
+        let mut granule = 0;
+        while pos < length {
             input.fill(0.0);
-            input[..count].copy_from_slice(&pcm_out[pos..pos + count]);
-            pos += count;
-            granule += (count / channels) as u64 * to48k;
+            let count = chunk.min(pcm_out.len().saturating_sub(pos));
+            if count > 0 {
+                input[..count].copy_from_slice(&pcm_out[pos..pos + count]);
+            }
+            pos += chunk;
+            granule += frame_samples as u64 * to48k;
             let len = encoder.encode_float(&input, &mut packet)?;
-            let end = if pos >= pcm_out.len() { PacketWriteEndInfo::EndStream } else { PacketWriteEndInfo::NormalPacket };
-            writer.write_packet(packet[..len].to_vec(), SERIAL, end, granule)?;
+            let end = if pos >= length { PacketWriteEndInfo::EndStream } else { PacketWriteEndInfo::NormalPacket };
+            writer.write_packet(packet[..len].to_vec(), SERIAL, end, granule.min(end_granule))?;
         }
     }
     // Check that the result decodes, as VPX does before storing it
@@ -531,4 +551,26 @@ pub fn encode_ogg_opus(pcm: &Pcm, channels: usize, bitrate: i32) -> Result<Vec<u
         bail!(tr!("created Opus file has the wrong channel count", "erzeugte Opus-Datei hat falsche Kanalzahl", "le fichier Opus créé a un mauvais nombre de canaux"));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nothing_of_the_end_is_lost() {
+        for frames in [48000, 47900, 48500] {
+            let pcm = Pcm { channels: 1, rate: 48000, samples: (0..frames).map(|i| (i as f32 * 0.05).sin() * 0.5).collect() };
+            let back = decode(&encode_ogg_opus(&pcm, 1, 96000).unwrap()).unwrap();
+            assert_eq!(back.frames(), frames);
+        }
+    }
+
+    #[test]
+    fn downmix_does_not_clip() {
+        let samples: Vec<f32> = (0..48000).flat_map(|i| { let v = (i as f32 * 0.05).sin() * 0.9; [v, v] }).collect();
+        let back = decode(&encode_ogg_opus(&Pcm { channels: 2, rate: 48000, samples }, 1, 96000).unwrap()).unwrap();
+        let full = back.samples.iter().filter(|v| v.abs() > 0.999).count();
+        assert!(full < back.samples.len() / 100, "{full} samples at full scale");
+    }
 }

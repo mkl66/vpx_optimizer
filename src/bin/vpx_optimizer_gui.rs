@@ -23,6 +23,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
+/// The limits offered for '--max-texture'
+const TEXTURE_SIZES: [u32; 4] = [1024, 2048, 4096, 8192];
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Tables,
@@ -41,6 +44,11 @@ struct App {
     force_images: bool,
     no_table_fixes: bool,
     ball_mapping: bool,
+    remove_unused: bool,
+    merge_duplicates: bool,
+    limit_texture: bool,
+    max_texture: u32,
+    directb2s: bool,
     // single tables
     tables: Vec<PathBuf>,
     analyse_only: bool,
@@ -99,6 +107,11 @@ impl App {
             force_images: false,
             no_table_fixes: false,
             ball_mapping: false,
+            remove_unused: false,
+            merge_duplicates: false,
+            limit_texture: false,
+            max_texture: 4096,
+            directb2s: false,
             tables: Vec::new(),
             analyse_only: false,
             backup: false,
@@ -160,6 +173,11 @@ impl App {
             format!("force_images={}", b(self.force_images)),
             format!("no_table_fixes={}", b(self.no_table_fixes)),
             format!("ball_mapping={}", b(self.ball_mapping)),
+            format!("remove_unused={}", b(self.remove_unused)),
+            format!("merge_duplicates={}", b(self.merge_duplicates)),
+            format!("limit_texture={}", b(self.limit_texture)),
+            format!("max_texture={}", self.max_texture),
+            format!("directb2s={}", b(self.directb2s)),
             String::new(),
         ]
         .join("\n")
@@ -199,6 +217,11 @@ impl App {
                 "force_images" => self.force_images = on,
                 "no_table_fixes" => self.no_table_fixes = on,
                 "ball_mapping" => self.ball_mapping = on,
+                "remove_unused" => self.remove_unused = on,
+                "merge_duplicates" => self.merge_duplicates = on,
+                "limit_texture" => self.limit_texture = on,
+                "max_texture" => self.max_texture = v.parse().ok().filter(|n| TEXTURE_SIZES.contains(n)).unwrap_or(4096),
+                "directb2s" => self.directb2s = on,
                 _ => {}
             }
         }
@@ -254,11 +277,23 @@ impl App {
             (self.force_images, "--force-images"),
             (self.no_table_fixes, "--no-table-fixes"),
             (self.ball_mapping, "--ball-mapping"),
+            (self.remove_unused, "--remove-unused"),
+            (self.merge_duplicates, "--merge-duplicates"),
         ]
         .iter()
         .filter(|(on, _)| *on)
         .map(|(_, f)| f.to_string())
+        .chain(self.limit_texture.then(|| format!("--max-texture={}", self.max_texture)))
         .collect()
+    }
+
+    /// The options of the analysis and of a run that writes
+    fn write_args(&self) -> Vec<String> {
+        let mut args = self.common_args();
+        if self.directb2s {
+            args.push("--directb2s".into());
+        }
+        args
     }
 
     fn begin(&mut self) -> (Sender<Msg>, Arc<AtomicBool>) {
@@ -275,7 +310,7 @@ impl App {
     fn start_tables(&mut self) {
         self.log.clear();
         let mut args = vec!["--no-color".to_string()];
-        args.extend(self.common_args());
+        args.extend(self.write_args());
         for (on, f) in [(self.analyse_only, "-a"), (self.backup && !self.analyse_only, "-b"), (self.verbose, "-v")] {
             if on {
                 args.push(f.into());
@@ -297,7 +332,7 @@ impl App {
             dir: PathBuf::from(self.path.trim()),
             recurse: self.a_recurse,
             include_optimized: self.a_include_optimized,
-            extra: self.common_args(),
+            extra: self.write_args(),
             comma: self.comma(),
             lang: self.lang,
         };
@@ -319,7 +354,7 @@ impl App {
             recurse: self.o_recurse,
             threshold_mb: threshold,
             backup: self.o_backup,
-            extra: self.common_args(),
+            extra: self.write_args(),
             lang: self.lang,
         };
         self.opt_rows.clear();
@@ -361,6 +396,7 @@ impl App {
 
     fn option_boxes(&mut self, ui: &mut egui::Ui) {
         let l = self.lang;
+        egui::ScrollArea::vertical().id_salt("options").max_height((ui.ctx().content_rect().height() * 0.42).max(90.0)).auto_shrink([false, true]).show(ui, |ui| {
         ui.add_enabled_ui(!self.running, |ui| {
             ui.checkbox(&mut self.no_sounds, tr(l, "Leave sounds alone", "Sounds nicht anfassen", "Ne pas toucher aux sons"));
             ui.checkbox(&mut self.no_images, tr(l, "Leave images alone", "Bilder nicht anfassen", "Ne pas toucher aux images"));
@@ -368,6 +404,21 @@ impl App {
             ui.checkbox(&mut self.force_images, tr(l, "Convert images even if not smaller", "Bilder auch umwandeln, wenn nicht kleiner", "Convertir les images même si plus grandes"));
             ui.checkbox(&mut self.no_table_fixes, tr(l, "No fixes of the table and its parts", "Keine Korrekturen an Tisch und Objekten", "Pas de corrections de la table et des objets"));
             ui.checkbox(&mut self.ball_mapping, tr(l, "Also turn off the ball's spherical mapping (changes its look)", "Auch 'spherical mapping' der Kugel abschalten (ändert das Aussehen)", "Désactiver aussi le 'spherical mapping' de la bille (change l'aspect)"));
+            ui.checkbox(&mut self.remove_unused, tr(l, "Remove unused sounds and images", "Unbenutzte Sounds und Bilder entfernen", "Retirer les sons et images inutilisés"))
+                .on_hover_text(tr(l, "Keeps everything the parts or the script name, also names the script puts together. Test the table afterwards.", "Behält alles, was Objekte oder Script nennen, auch im Script zusammengesetzte Namen. Den Tisch danach testen.", "Garde tout ce que les objets ou le script nomment, aussi les noms composés par le script. Tester la table ensuite."));
+            ui.checkbox(&mut self.merge_duplicates, tr(l, "Merge duplicate sounds and images", "Doppelte Sounds und Bilder zusammenführen", "Fusionner les sons et images en double"));
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.limit_texture, tr(l, "Scale down images larger than", "Bilder verkleinern, die größer sind als", "Réduire les images plus grandes que"));
+                ui.add_enabled_ui(self.limit_texture, |ui| {
+                    egui::ComboBox::from_id_salt("max_texture").selected_text(format!("{} px", self.max_texture)).show_ui(ui, |ui| {
+                        for size in TEXTURE_SIZES {
+                            ui.selectable_value(&mut self.max_texture, size, format!("{size} px"));
+                        }
+                    });
+                });
+            });
+            ui.checkbox(&mut self.directb2s, tr(l, "Also compress the backglass (.directb2s)", "Auch das Backglass (.directb2s) komprimieren", "Compresser aussi le backglass (.directb2s)"));
+        });
         });
     }
 
@@ -515,11 +566,18 @@ impl App {
                 }
             });
         }
-        let headers = [self.t("Table", "Tisch", "Table"), self.t("Date", "Datum", "Date"), self.t("Size", "Größe", "Taille"), self.t("New size", "Neue Größe", "Nouvelle taille"), self.t("Saved", "Eingespart", "Économie"), "%", "Status", "NVOffset"];
+        let headers = [self.t("Table", "Tisch", "Table"), self.t("Date", "Datum", "Date"), self.t("Size", "Größe", "Taille"), self.t("New size", "Neue Größe", "Nouvelle taille"), self.t("Saved", "Eingespart", "Économie"), "%", "Assets", "Backglass", "Status", "NVOffset"];
         egui::ScrollArea::both().id_salt("rows").auto_shrink([false, false]).show(ui, |ui| {
-            egui::Grid::new("rows_grid").striped(true).num_columns(8).spacing([16.0, 5.0]).show(ui, |ui| {
+            egui::Grid::new("rows_grid").striped(true).num_columns(10).spacing([16.0, 5.0]).show(ui, |ui| {
+                let hints = [
+                    ("Assets", self.t("Size of the unused and duplicate sounds and images (part of the saving)", "Größe der unbenutzten und doppelten Sounds und Bilder (Teil der Ersparnis)", "Taille des sons et images inutilisés et en double (inclus dans l'économie)")),
+                    ("Backglass", self.t("Saved by compressing the .directb2s (part of the saving)", "Durch Komprimieren der .directb2s eingespart (Teil der Ersparnis)", "Économie sur le .directb2s compressé (inclus dans l'économie)")),
+                ];
                 for h in headers {
-                    ui.label(RichText::new(h).strong().color(theme::teal()));
+                    let label = ui.label(RichText::new(h).strong().color(theme::teal()));
+                    if let Some((_, hint)) = hints.iter().find(|(name, _)| *name == h) {
+                        label.on_hover_text(*hint);
+                    }
                 }
                 ui.end_row();
                 for r in &self.rows {
@@ -538,6 +596,8 @@ impl App {
                             ui.label("-");
                         }
                     }
+                    right(ui, RichText::new(self.size(r.assets)).color(theme::saving_color(r.assets.unwrap_or(0.0))));
+                    right(ui, RichText::new(self.size(r.backglass)).color(theme::saving_color(r.backglass.unwrap_or(0.0))));
                     let status = if r.status == "OK" { theme::green() } else { theme::red() };
                     ui.label(RichText::new(&r.status).color(status));
                     let mark = if r.nvoffset.starts_with("Fehler") { theme::red() } else { theme::green() };

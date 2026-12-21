@@ -9,8 +9,24 @@
 
 #[macro_use]
 mod lang;
+
+/// Set for '--json': the text output is left out
+static QUIET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// println! of the text output
+macro_rules! say {
+    ($($t:tt)*) => {
+        if !QUIET.load(Ordering::Relaxed) {
+            println!($($t)*)
+        }
+    };
+}
+
+mod assets;
 mod audit;
+mod b2s;
 mod mac;
+mod md5;
 mod sound;
 mod texture;
 mod vpx;
@@ -52,6 +68,8 @@ fn colored(item: &Item) -> String {
 use anstream::{eprint, println};
 use anyhow::{Context, Result, bail};
 use color::{paint, painted_count};
+use std::panic::AssertUnwindSafe;
+use serde_json::{Value, json};
 use audit::{Item, Severity};
 use clap::{CommandFactory, FromArgMatches};
 use rayon::prelude::*;
@@ -59,14 +77,14 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-#[derive(clap::Parser)]
+#[derive(clap::Parser, Clone)]
 #[command(
     version,
     about = "Checks a Visual Pinball X table (.vpx) like VPX's table audit and fixes what VPX's audit can fix",
     after_help = "Without -a, '<name> (optimized).vpx' is written next to the table; the table itself is not changed.\nWith -b the table is renamed to '<name> (old).vpx' and the optimized table gets its name."
 )]
 struct Args {
-    /// The table to optimize (.vpx)
+    /// The table to optimize (.vpx), or a folder: every table in it
     table: PathBuf,
     /// Analysis only: show the findings and sizes, write nothing
     #[arg(short = 'a', long = "analyse")]
@@ -105,6 +123,24 @@ struct Args {
     /// Only recompute the checksum (GameStg/MAC) and compare it with the stored one
     #[arg(long, hide = true)]
     check_mac: bool,
+    /// With a folder: also the tables in its subfolders
+    #[arg(short, long)]
+    recurse: bool,
+    /// Remove the sounds and images that neither the parts nor the script use
+    #[arg(long)]
+    remove_unused: bool,
+    /// Store sounds and images that are in the table twice only once
+    #[arg(long)]
+    merge_duplicates: bool,
+    /// Scale down images with a side longer than this, e.g. 4096
+    #[arg(long, value_name = "PIXELS", value_parser = clap::value_parser!(u32).range(64..=16384))]
+    max_texture: Option<u32>,
+    /// Also compress the PNG images of the table's backglass (.directb2s) again, without loss
+    #[arg(long)]
+    directb2s: bool,
+    /// Machine readable output (JSON) instead of text
+    #[arg(long, conflicts_with_all = ["nvoffset_only", "check_mac"])]
+    json: bool,
     /// Also list the notes (info) of the audit and every conversion
     #[arg(short, long)]
     verbose: bool,
@@ -128,7 +164,7 @@ fn command() -> clap::Command {
 
 fn german_help(cmd: clap::Command) -> clap::Command {
     let help = [
-        ("table", "Der zu optimierende Tisch (.vpx)"),
+        ("table", "Der zu optimierende Tisch (.vpx) oder ein Verzeichnis: alle Tische darin"),
         ("analyse", "Nur analysieren: Meldungen und Größen ausgeben, nichts schreiben"),
         ("output", "Ausgabe-Datei (Standard: '<Name> (optimized).vpx' neben dem Tisch)"),
         ("backup", "Das Original in '<Name> (old).vpx' umbenennen und dem optimierten Tisch den Originalnamen geben"),
@@ -142,6 +178,12 @@ fn german_help(cmd: clap::Command) -> clap::Command {
         ("no_color", "Ausgabe ohne Farben"),
         ("verbose", "Auch die Hinweise (Info) des Audits und jede Umwandlung einzeln auflisten"),
         ("german", "Ausgabe auf Deutsch"),
+        ("recurse", "Bei einem Verzeichnis: auch die Tische in den Unterverzeichnissen"),
+        ("remove_unused", "Sounds und Bilder entfernen, die weder Objekte noch Script verwenden"),
+        ("merge_duplicates", "Doppelt im Tisch liegende Sounds und Bilder nur einmal speichern"),
+        ("max_texture", "Bilder mit einer längeren Seite als diese verkleinern, z. B. 4096"),
+        ("directb2s", "Auch die PNG-Bilder der Backglass-Datei (.directb2s) verlustfrei neu komprimieren"),
+        ("json", "Maschinenlesbare Ausgabe (JSON) statt Text"),
         ("french", "Ausgabe auf Französisch"),
     ];
     let mut cmd = cmd
@@ -159,7 +201,7 @@ fn german_help(cmd: clap::Command) -> clap::Command {
 
 fn french_help(cmd: clap::Command) -> clap::Command {
     let help = [
-        ("table", "La table à optimiser (.vpx)"),
+        ("table", "La table à optimiser (.vpx) ou un dossier : toutes ses tables"),
         ("analyse", "Analyse seule : afficher les messages et les tailles, ne rien écrire"),
         ("output", "Fichier de sortie (par défaut : '<nom> (optimized).vpx' à côté de la table)"),
         ("backup", "Renommer l'original en '<nom> (old).vpx' et donner le nom d'origine à la table optimisée"),
@@ -173,6 +215,12 @@ fn french_help(cmd: clap::Command) -> clap::Command {
         ("no_color", "Sortie sans couleurs"),
         ("verbose", "Lister aussi les remarques (info) de l'audit et chaque conversion"),
         ("german", "Sortie en allemand"),
+        ("recurse", "Avec un dossier : aussi les tables des sous-dossiers"),
+        ("remove_unused", "Retirer les sons et images que ni les objets ni le script n'utilisent"),
+        ("merge_duplicates", "Ne stocker qu'une fois les sons et images présents en double"),
+        ("max_texture", "Réduire les images dont un côté dépasse cette taille, p. ex. 4096"),
+        ("directb2s", "Recompresser aussi sans perte les images PNG du backglass (.directb2s)"),
+        ("json", "Sortie lisible par machine (JSON) au lieu de texte"),
         ("french", "Sortie en français"),
     ];
     let mut cmd = cmd
@@ -200,11 +248,15 @@ struct AssetResult {
     replacement: Option<Vec<u8>>,
     /// What was done, or why nothing was done
     note: String,
+    /// Old and new pixel size of a scaled down image
+    resized: Option<((u32, u32), (u32, u32))>,
+    /// Leaves the table (unused or duplicate)
+    removed: bool,
 }
 
 impl AssetResult {
     fn fine(name: String, size: usize) -> Self {
-        Self { name, findings: Vec::new(), before: size, after: size, replacement: None, note: String::new() }
+        Self { name, findings: Vec::new(), before: size, after: size, replacement: None, note: String::new(), resized: None, removed: false }
     }
 }
 
@@ -292,6 +344,23 @@ fn process_image(stream: &[u8], args: &Args, flexdmd: &audit::FlexDmdImages) -> 
     let path = img.path();
     let hdr = texture::is_hdr(&path, data);
     let path_text = String::from_utf8_lossy(&path).to_lowercase();
+    if let Some(max) = args.max_texture.filter(|_| !args.no_images && !flexdmd.contains(&name))
+        && let Some(from) = texture::dimensions(data).filter(|(w, h)| *w.max(h) > max)
+    {
+        match texture::shrink(data, hdr, max) {
+            Ok((small, ext, to)) => {
+                r.note = format!("{}x{} -> {}x{}", from.0, from.1, to.0, to.1);
+                r.after = small.len();
+                r.resized = Some((from, to));
+                let new_path = sound::replace_extension(&path, &img.name(), ext);
+                let mut img = img;
+                img.set_size(to.0, to.1);
+                r.replacement = Some(img.serialize_with(small, &new_path));
+            }
+            Err(e) => r.note = e.to_string(),
+        }
+        return r;
+    }
     if !hdr && texture::is_webp(data) && flexdmd.surely_contains(&name) {
         // FlexDMD loads it from the table file but cannot read WebP: back to PNG
         r.findings.push(Item::new(
@@ -503,36 +572,36 @@ fn table_fixes<'a>(file: &vpx::VpxFile, items: impl Iterator<Item = &'a Item>) -
 fn nvoffset_only(args: &Args, file: &vpx::VpxFile) -> Result<()> {
     // VPX runs a script file of the same name instead of the one in the table
     if args.table.with_extension("vbs").exists() {
-        println!("NVOffset: sidecar ('{}' replaces the table's script and is not changed)", args.table.with_extension("vbs").display());
+        say!("NVOffset: sidecar ('{}' replaces the table's script and is not changed)", args.table.with_extension("vbs").display());
     }
     let (places, change) = match audit::nvoffset(file) {
         audit::NvOffset::Unused => {
-            println!("NVOffset: unused");
+            say!("NVOffset: unused");
             return Ok(());
         }
         audit::NvOffset::Removed => {
-            println!("NVOffset: already-removed");
+            say!("NVOffset: already-removed");
             return Ok(());
         }
         audit::NvOffset::Found(places, change) => (places, change),
     };
     if args.analyse {
-        println!("NVOffset: found {places}");
+        say!("NVOffset: found {places}");
         return Ok(());
     }
     let item = Item::new(Severity::Error, "NVOffset".to_string()).with_fix(vec![change]);
     let fixes = table_fixes(file, std::iter::once(&item)).map_err(|why| anyhow::anyhow!(why))?;
     let temporary = temporary_output(&args.table);
-    file.write(&temporary, &fixes.replacements, &fixes.added)?;
+    file.write(&temporary, &fixes.replacements, &fixes.added, &Default::default())?;
     let old = old_name(&args.table);
     if old.exists() {
         // The original is kept already
         std::fs::rename(&temporary, &args.table)
             .with_context(|| tr!("'{}' cannot be written", "'{}' kann nicht geschrieben werden", "impossible d'écrire '{}'", args.table.display()))?;
-        println!("NVOffset: removed {places}");
+        say!("NVOffset: removed {places}");
     } else {
         swap_names(&args.table, &old, &temporary)?;
-        println!("NVOffset: removed {places} (original: {})", old.display());
+        say!("NVOffset: removed {places} (original: {})", old.display());
     }
     Ok(())
 }
@@ -552,6 +621,73 @@ fn percent(before: usize, after: usize) -> String {
     }
 }
 
+/// The .directb2s next to the table
+fn backglass_of(table: &Path) -> PathBuf {
+    table.with_extension("directb2s")
+}
+
+/// '--directb2s': the backglass gets the name that fits the written table
+fn process_backglass(args: &Args, output: &Path, old: &Path, changed: bool) -> Result<Value> {
+    let source = backglass_of(&args.table);
+    if !args.directb2s || !source.exists() {
+        return Ok(Value::Null);
+    }
+    let xml = std::fs::read(&source)?;
+    let result = b2s::optimize(&xml)?;
+    let mut written = None;
+    if !args.analyse && result.smaller > 0 {
+        if args.backup {
+            let kept = backglass_of(old);
+            if kept.exists() {
+                bail!(tr!("'{}' already exists", "'{}' gibt es schon", "'{}' existe déjà", kept.display()));
+            }
+            std::fs::rename(&source, &kept)?;
+            if let Err(e) = vpx::write_whole(&source, &result.xml) {
+                let _ = std::fs::rename(&kept, &source);
+                return Err(e);
+            }
+            written = Some(source.clone());
+        } else {
+            // B2S pairs by name: an unchanged table is copied, so that the new backglass has its table
+            if !changed {
+                std::fs::copy(&args.table, output).with_context(|| output.display().to_string())?;
+                say!("\n{} {}", paint(color::GOOD_BOLD, tr!("Written:", "Geschrieben:", "Écrit :")), paint(color::NAME, output.display()));
+            }
+            let target = backglass_of(output);
+            vpx::write_whole(&target, &result.xml)?;
+            written = Some(target);
+        }
+    }
+    say!(
+        "  {} {:>9} -> {}{}   {}",
+        paint(color::BOLD, format!("{:11}", "directb2s")),
+        mb(xml.len()),
+        paint(color::BOLD, format!("{:>9}", mb(result.xml.len()))),
+        percent(xml.len(), result.xml.len()),
+        paint(color::DIM, tr!("({} of {} images smaller)", "({} von {} Bildern kleiner)", "({} images sur {} réduites)", result.smaller, result.images))
+    );
+    Ok(json!({ "before": xml.len(), "after": result.xml.len(), "images": result.images, "smaller": result.smaller, "written": written }))
+}
+
+/// The tables of a folder, without the '(old)' and '(optimized)' ones
+fn tables_in(dir: &Path, recurse: bool, out: &mut Vec<PathBuf>) -> Result<()> {
+    for entry in std::fs::read_dir(dir).with_context(|| dir.display().to_string())? {
+        let path = entry?.path();
+        if path.is_dir() {
+            if recurse {
+                tables_in(&path, true, out)?;
+            }
+        } else if path.extension().is_some_and(|x| x.eq_ignore_ascii_case("vpx")) {
+            let stem = path.file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
+            if !(stem.ends_with("(old)") || stem.ends_with("(optimized)")) {
+                out.push(path);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// One table, or every table of a folder: a failing table does not stop the others
 fn main() -> Result<()> {
     lang::set(lang::requested());
     let args = Args::from_arg_matches(&command().get_matches()).unwrap_or_else(|e| e.exit());
@@ -565,7 +701,53 @@ fn main() -> Result<()> {
     if args.no_color {
         anstream::ColorChoice::Never.write_global();
     }
-    // With -b the optimized table is first written next to the table, then the names are swapped
+    QUIET.store(args.json, Ordering::Relaxed);
+    let folder = args.table.is_dir();
+    if !folder && !args.json {
+        return process(&args).map(|_| ());
+    }
+    let mut tables = vec![args.table.clone()];
+    if folder {
+        if args.output.is_some() {
+            bail!(tr!("'--output' needs a single table", "'--output' geht nur mit einem einzelnen Tisch", "'--output' demande une seule table"));
+        }
+        tables.clear();
+        tables_in(&args.table, args.recurse, &mut tables)?;
+        tables.sort();
+    }
+    let mut reports = Vec::new();
+    let (mut failed, mut before, mut after) = (0, 0, 0);
+    for (i, table) in tables.iter().enumerate() {
+        say!("\n{}", paint(color::HEADING, format!("=== {}/{}: {} ===", i + 1, tables.len(), table.display())));
+        let one = Args { table: table.clone(), ..args.clone() };
+        let result = std::panic::catch_unwind(|| process(&one)).unwrap_or_else(|_| Err(anyhow::anyhow!("internal error")));
+        match result {
+            Ok(report) => {
+                before += report["sizes"]["file"]["before"].as_u64().unwrap_or(0);
+                after += report["sizes"]["file"]["after"].as_u64().unwrap_or(0);
+                reports.push(report);
+            }
+            Err(e) => {
+                failed += 1;
+                say!("{}", paint(color::ERROR, format!("{e:#}")));
+                reports.push(json!({ "table": table, "status": "error", "error": format!("{e:#}") }));
+            }
+        }
+    }
+    if args.json {
+        let all = json!({ "schema": 1, "version": env!("CARGO_PKG_VERSION"), "analyse": args.analyse, "tables": reports });
+        anstream::println!("{}", serde_json::to_string_pretty(&all)?);
+    } else {
+        say!("\n{}", paint(color::HEADING, tr!("{} tables, {failed} with errors: {} -> {}", "{} Tische, {failed} mit Fehlern: {} -> {}", "{} tables, {failed} en erreur : {} -> {}", tables.len(), mb(before as usize), mb(after as usize))));
+    }
+    if failed > 0 {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+/// Optimizes (or analyses) the table 'args.table' and reports what was done
+fn process(args: &Args) -> Result<Value> {    // With -b the optimized table is first written next to the table, then the names are swapped
     let old = old_name(&args.table);
     if args.backup && old.exists() {
         bail!(tr!("'{}' already exists", "'{}' gibt es schon", "'{}' existe déjà", old.display()));
@@ -579,10 +761,10 @@ fn main() -> Result<()> {
         bail!(tr!("The output must not be the table itself", "Die Ausgabe darf nicht der Tisch selbst sein", "La sortie ne doit pas être la table elle-même"));
     }
 
-    println!("{} {} ...", paint(color::DIM, tr!("Reading", "Lese", "Lecture de")), paint(color::NAME, args.table.display()));
+    say!("{} {} ...", paint(color::DIM, tr!("Reading", "Lese", "Lecture de")), paint(color::NAME, args.table.display()));
     let file = vpx::VpxFile::read(&args.table)?;
     if args.nvoffset_only {
-        return nvoffset_only(&args, &file);
+        return nvoffset_only(args, &file).map(|()| Value::Null);
     }
     let version = file.file_version();
     let sounds = numbered(&file, "Sound");
@@ -590,25 +772,44 @@ fn main() -> Result<()> {
     if args.check_mac {
         let computed = file.stream(GAME_DATA).and_then(|gd| mac::compute(&file, gd, &HashMap::new()));
         let hex = |b: &[u8]| b.iter().map(|b| format!("{b:02x}")).collect::<String>();
-        println!("{} {}", tr!("stored:  ", "gespeichert:", "enregistrée :"), file.stream(MAC).map(hex).unwrap_or_default());
-        println!("{} {}", tr!("computed:", "berechnet:  ", "calculée :   "), computed.map(|m| hex(&m)).unwrap_or_default());
-        return Ok(());
+        say!("{} {}", tr!("stored:  ", "gespeichert:", "enregistrée :"), file.stream(MAC).map(hex).unwrap_or_default());
+        say!("{} {}", tr!("computed:", "berechnet:  ", "calculée :   "), computed.map(|m| hex(&m)).unwrap_or_default());
+        return Ok(Value::Null);
     }
-    println!("{}", paint(color::DIM, tr!("File format {}.{:02}, {} sounds, {} images", "Dateiformat {}.{:02}, {} Sounds, {} Bilder", "Format de fichier {}.{:02}, {} sons, {} images", version / 100, version % 100, sounds.len(), images.len())));
+    say!("{}", paint(color::DIM, tr!("File format {}.{:02}, {} sounds, {} images", "Dateiformat {}.{:02}, {} Sounds, {} Bilder", "Format de fichier {}.{:02}, {} sons, {} images", version / 100, version % 100, sounds.len(), images.len())));
 
     let (head, tail) = audit::run(&file, version, &audit::Options { ball_mapping: args.ball_mapping, sidecar_script: args.table.with_extension("vbs").exists() });
-    let table_fixes = if args.no_table_fixes { Ok(TableFixes::default()) } else { table_fixes(&file, head.iter().chain(&tail)) };
-    let (table_fixes, table_fix_problem) = match table_fixes {
+    let flexdmd = audit::FlexDmdImages::read(&file);
+    let mut unreadable = false;
+    let mut assets_plan = assets::Plan::default();
+    if args.remove_unused || args.merge_duplicates {
+        let sidecar = std::fs::read(args.table.with_extension("vbs")).ok();
+        match assets::Usage::read(&file, sidecar.as_deref()) {
+            Some(usage) => {
+                let none = Vec::new();
+                let of_sounds = if args.no_sounds { &none } else { &sounds };
+                let of_images = if args.no_images { &none } else { &images };
+                assets_plan = assets::plan(&file, &usage, version, of_sounds, of_images, args.remove_unused, args.merge_duplicates, &flexdmd);
+            }
+            None => unreadable = true,
+        }
+    }
+    let asset_item = (!assets_plan.removed.is_empty()).then(|| Item::new(Severity::Info, "assets").with_fix(std::mem::take(&mut assets_plan.changes)));
+    let audit_items = head.iter().chain(&tail).filter(|_| !args.no_table_fixes);
+    let (table_fixes, table_fix_problem) = match table_fixes(&file, asset_item.iter().chain(audit_items)) {
         Ok(f) => (f, None),
         Err(why) => (TableFixes::default(), Some(why)),
     };
+    // Without a new checksum nothing can be removed
+    if table_fix_problem.is_some() {
+        assets_plan.removed.clear();
+    }
 
-    let flexdmd = audit::FlexDmdImages::read(&file);
     let total = sounds.len() + images.len();
     let done = AtomicUsize::new(0);
     let tick = || {
         let n = done.fetch_add(1, Ordering::Relaxed) + 1;
-        if n % 25 == 0 || n == total {
+        if (n % 25 == 0 || n == total) && !QUIET.load(Ordering::Relaxed) {
             eprint!("\r{}", paint(color::DIM, tr!("Analysing sounds and images {n}/{total} ...", "Analysiere Sounds und Bilder {n}/{total} ...", "Analyse des sons et des images {n}/{total} ...")));
         }
     };
@@ -625,9 +826,18 @@ fn main() -> Result<()> {
         .par_iter()
         .with_max_len(1)
         .map(|j| {
-            let r = match j {
-                Job::Sound(p, d) => (true, (*p).clone(), process_sound(d, version, &args)),
-                Job::Image(p, d) => (false, (*p).clone(), process_image(d, &args, &flexdmd)),
+            // A broken asset that makes a decoder panic stays as it is, the rest of the table goes on
+            let guarded = |d: &[u8], run: &dyn Fn() -> AssetResult| {
+                std::panic::catch_unwind(AssertUnwindSafe(run)).unwrap_or_else(|_| {
+                    let mut r = AssetResult::fine("?".into(), d.len());
+                    r.findings.push(Item::new(Severity::Error, "a sound or image could not be processed (internal decoder error), it stays unchanged".to_string()));
+                    r.note = tr!("not readable", "nicht lesbar", "illisible");
+                    r
+                })
+            };
+            let r = match *j {
+                Job::Sound(p, d) => (true, p.clone(), guarded(d, &|| process_sound(d, version, args))),
+                Job::Image(p, d) => (false, p.clone(), guarded(d, &|| process_image(d, args, &flexdmd))),
             };
             tick();
             r
@@ -644,7 +854,15 @@ fn main() -> Result<()> {
     };
     order(&mut sound_results, &sounds);
     order(&mut image_results, &images);
-    eprint!("\r{:60}\r", "");
+    if !QUIET.load(Ordering::Relaxed) {
+        eprint!("\r{:60}\r", "");
+    }
+    let removed: std::collections::HashSet<PathBuf> = assets_plan.removed.iter().map(|r| r.path.clone()).collect();
+    for (path, r) in sound_results.iter_mut().chain(&mut image_results) {
+        if removed.contains(path) {
+            (r.removed, r.replacement, r.after, r.resized) = (true, None, 0, None);
+        }
+    }
 
     // Findings, in VPX's order: table and parts, sounds, images, backdrops
     let findings: Vec<&Item> = head
@@ -654,32 +872,32 @@ fn main() -> Result<()> {
         .collect();
     let count = |s| findings.iter().filter(|i| i.severity == s).count();
     let (errors, warnings, infos) = (count(Severity::Error), count(Severity::Warning), count(Severity::Info));
-    println!("\n{}", paint(color::HEADING, tr!("Findings of the table (audit as in VPX):", "Meldungen des Tischs (Audit wie in VPX):", "Messages de la table (audit comme dans VPX) :")));
+    say!("\n{}", paint(color::HEADING, tr!("Findings of the table (audit as in VPX):", "Meldungen des Tischs (Audit wie in VPX):", "Messages de la table (audit comme dans VPX) :")));
     for item in &findings {
         if item.severity != Severity::Info || args.verbose {
-            println!("{}", colored(item));
+            say!("{}", colored(item));
         }
     }
     if errors + warnings + infos == 0 {
-        println!("{}", paint(color::GOOD, ". No issue identified."));
+        say!("{}", paint(color::GOOD, ". No issue identified."));
     } else if infos > 0 && !args.verbose {
-        println!("{}", paint(color::DIM, tr!("  ... plus {infos} notes (info), shown with -v", "  ... dazu {infos} Hinweise (Info), mit -v anzeigen", "  ... plus {infos} remarques (info), affichées avec -v")));
+        say!("{}", paint(color::DIM, tr!("  ... plus {infos} notes (info), shown with -v", "  ... dazu {infos} Hinweise (Info), mit -v anzeigen", "  ... plus {infos} remarques (info), affichées avec -v")));
     }
     let (e, w) = (painted_count(color::ERROR_TAG, errors), painted_count(color::WARNING_TAG, warnings));
-    println!("{} {}", paint(color::BOLD, "=>"), tr!("{e} errors, {w} warnings, {infos} notes", "{e} Fehler, {w} Warnungen, {infos} Hinweise", "{e} erreurs, {w} avertissements, {infos} remarques"));
+    say!("{} {}", paint(color::BOLD, "=>"), tr!("{e} errors, {w} warnings, {infos} notes", "{e} Fehler, {w} Warnungen, {infos} Hinweise", "{e} erreurs, {w} avertissements, {infos} remarques"));
 
     // What the optimization does about them
     let assets = || sound_results.iter().chain(&image_results).map(|(_, r)| r);
-    let table_fixed = |i: &&Item| table_fixes.applied && !i.fix.is_empty();
+    let table_fixed = |i: &&Item| table_fixes.applied && !args.no_table_fixes && !i.fix.is_empty();
     let fixed_items: Vec<&Item> =
-        assets().filter(|r| r.replacement.is_some()).flat_map(|r| &r.findings).chain(head.iter().chain(&tail).filter(table_fixed)).collect();
+        assets().filter(|r| r.replacement.is_some() || r.removed).flat_map(|r| &r.findings).chain(head.iter().chain(&tail).filter(table_fixed)).collect();
     let fixed = |s| fixed_items.iter().filter(|f| f.severity == s).count();
     let verb = match args.analyse {
         true => tr!("fixable", "behebbar", "corrigeables"),
         false => tr!("fixed", "behoben", "corrigés"),
     };
     let (fixed_errors, fixed_warnings, fixed_infos) = (fixed(Severity::Error), fixed(Severity::Warning), fixed(Severity::Info));
-    println!(
+    say!(
         "{}",
         paint(if fixed_items.is_empty() { color::DIM } else { color::GOOD }, tr!(
             "   {verb} by the optimization: {fixed_errors} errors, {fixed_warnings} warnings, {fixed_infos} notes",
@@ -690,14 +908,14 @@ fn main() -> Result<()> {
         let (left_errors, left_warnings) = (errors - fixed_errors, warnings - fixed_warnings);
         let (e, w, i) = (painted_count(color::ERROR_TAG, left_errors), painted_count(color::WARNING_TAG, left_warnings), infos - fixed_infos);
         let why = paint(color::DIM, tr!("(script and parts, to be fixed in the VPX editor)", "(Script und Objekte, nur im VPX-Editor zu beheben)", "(script et objets, à corriger dans l'éditeur VPX)"));
-        println!("   {}", tr!("remaining: {e} errors, {w} warnings, {i} notes {why}", "bleiben: {e} Fehler, {w} Warnungen, {i} Hinweise {why}", "restent : {e} erreurs, {w} avertissements, {i} remarques {why}"));
+        say!("   {}", tr!("remaining: {e} errors, {w} warnings, {i} notes {why}", "bleiben: {e} Fehler, {w} Warnungen, {i} Hinweise {why}", "restent : {e} erreurs, {w} avertissements, {i} remarques {why}"));
     }
     if let Some(why) = &table_fix_problem {
-        println!("   {}", paint(color::ERROR, tr!("Fixes of the table and its parts not applied: {why}", "Korrekturen an Tisch und Objekten nicht angewendet: {why}", "Corrections de la table et des objets non appliquées : {why}")));
+        say!("   {}", paint(color::ERROR, tr!("Fixes of the table and its parts not applied: {why}", "Korrekturen an Tisch und Objekten nicht angewendet: {why}", "Corrections de la table et des objets non appliquées : {why}")));
     }
     let unfixed_ball = head.iter().any(|i| i.text.contains("'spherical mapping'") && i.fix.is_empty());
     if unfixed_ball && !args.no_table_fixes {
-        println!(
+        say!(
             "   {}",
             paint(
                 color::DIM,
@@ -708,12 +926,12 @@ fn main() -> Result<()> {
             )
         );
     }
-    if args.verbose && table_fixes.applied {
+    if args.verbose && table_fixes.applied && !args.no_table_fixes {
         let fixes: Vec<_> = head.iter().chain(&tail).filter(|i| !i.fix.is_empty()).collect();
         if !fixes.is_empty() {
-            println!("\n{}", paint(color::HEADING, tr!("Fixes of the table and its parts:", "Korrekturen an Tisch und Objekten:", "Corrections de la table et des objets :")));
+            say!("\n{}", paint(color::HEADING, tr!("Fixes of the table and its parts:", "Korrekturen an Tisch und Objekten:", "Corrections de la table et des objets :")));
             for i in fixes {
-                println!("  {} {}", paint(color::GOOD_BOLD, "+"), i.text);
+                say!("  {} {}", paint(color::GOOD_BOLD, "+"), i.text);
             }
         }
     }
@@ -727,11 +945,11 @@ fn main() -> Result<()> {
                 true => tr!("Script optimizations (applied when writing):", "Script-Optimierungen (werden beim Schreiben angewendet):", "Optimisations du script (appliquées à l'écriture) :"),
                 false => tr!("Script optimizations:", "Script-Optimierungen:", "Optimisations du script :"),
             };
-            println!("\n{}", paint(color::HEADING, heading));
+            say!("\n{}", paint(color::HEADING, heading));
             for c in &changes {
                 let label = tr!("line {}", "Zeile {}", "ligne {}", c.line);
-                println!("  {} {}", paint(color::ERROR_TAG, format!("{label:>11}:")), paint(color::DIM, c.before.trim()));
-                println!("  {} {}", paint(color::ERROR_TAG, format!("{:>11} ", "->")), paint(color::ERROR, c.after.trim()));
+                say!("  {} {}", paint(color::ERROR_TAG, format!("{label:>11}:")), paint(color::DIM, c.before.trim()));
+                say!("  {} {}", paint(color::ERROR_TAG, format!("{:>11} ", "->")), paint(color::ERROR, c.after.trim()));
             }
             if !appended.is_empty() {
                 // The names of the appended Subs and Functions
@@ -750,26 +968,49 @@ fn main() -> Result<()> {
                     appended.len(),
                     names.join(", ")
                 );
-                println!("  {} {}", paint(color::ERROR_TAG, format!("{:>11} ", "+")), paint(color::ERROR, text));
+                say!("  {} {}", paint(color::ERROR_TAG, format!("{:>11} ", "+")), paint(color::ERROR, text));
                 if args.verbose {
                     for l in &appended {
-                        println!("  {:>11}  {}", "", paint(color::ERROR, l));
+                        say!("  {:>11}  {}", "", paint(color::ERROR, l));
                     }
                 }
             }
         }
     }
-    let not_converted: Vec<_> = assets().filter(|r| !r.findings.is_empty() && r.replacement.is_none() && !r.note.is_empty()).collect();
+    let not_converted: Vec<_> = assets().filter(|r| !r.findings.is_empty() && r.replacement.is_none() && !r.removed && !r.note.is_empty()).collect();
     if !not_converted.is_empty() {
-        println!("\n{}", paint(color::HEADING, tr!("Not converted:", "Nicht umgewandelt:", "Non converti :")));
+        say!("\n{}", paint(color::HEADING, tr!("Not converted:", "Nicht umgewandelt:", "Non converti :")));
         for r in not_converted {
-            println!("  {}: {}", paint(color::WARNING_TAG, &r.name), paint(color::WARNING, &r.note));
+            say!("  {}: {}", paint(color::WARNING_TAG, &r.name), paint(color::WARNING, &r.note));
         }
     }
     if args.verbose {
-        println!("\n{}", paint(color::HEADING, tr!("Conversions:", "Umwandlungen:", "Conversions :")));
+        say!("\n{}", paint(color::HEADING, tr!("Conversions:", "Umwandlungen:", "Conversions :")));
         for r in assets().filter(|r| r.replacement.is_some()) {
-            println!("  {}: {} ({} -> {})", paint(color::NAME, &r.name), r.note, mb(r.before), paint(color::GOOD, mb(r.after)));
+            say!("  {}: {} ({} -> {})", paint(color::NAME, &r.name), r.note, mb(r.before), paint(color::GOOD, mb(r.after)));
+        }
+    }
+
+    if unreadable {
+        say!("\n{}", paint(color::WARNING, tr!("Nothing removed or merged: the table's script cannot be read.", "Nichts entfernt oder zusammengeführt: das Script des Tischs ist nicht lesbar.", "Rien retiré ni fusionné : le script de la table est illisible.")));
+    }
+    if args.remove_unused || args.merge_duplicates {
+        let bytes: usize = assets_plan.removed.iter().map(|r| r.bytes).sum();
+        say!("\n{}", paint(color::HEADING, tr!("Unused and duplicate assets: {} ({})", "Unbenutzte und doppelte Assets: {} ({})", "Assets inutilisés et en double : {} ({})", assets_plan.removed.len(), mb(bytes))));
+        for r in &assets_plan.removed {
+            let kind = if r.sound { tr!("sound", "Sound", "son") } else { tr!("image", "Bild", "image") };
+            let why = match &r.into {
+                Some(into) => tr!("same as '{into}'", "gleich wie '{into}'", "identique à '{into}'"),
+                None => tr!("unused", "unbenutzt", "inutilisé"),
+            };
+            say!("  - {kind} '{}': {why} ({})", paint(color::NAME, &r.name), mb(r.bytes));
+        }
+    }
+    let resized: Vec<&AssetResult> = assets().filter(|r| r.resized.is_some()).collect();
+    if !resized.is_empty() {
+        say!("\n{}", paint(color::HEADING, tr!("Scaled down images:", "Verkleinerte Bilder:", "Images réduites :")));
+        for r in &resized {
+            say!("  {}: {} ({} -> {})", paint(color::NAME, &r.name), r.note, mb(r.before), mb(r.after));
         }
     }
 
@@ -784,12 +1025,12 @@ fn main() -> Result<()> {
         true => tr!("Sizes before -> after the optimization (computed):", "Größen vorher -> nach der Optimierung (berechnet):", "Tailles avant -> après l'optimisation (calculées) :"),
         false => tr!("Sizes before -> after the optimization:", "Größen vorher -> nach der Optimierung:", "Tailles avant -> après l'optimisation :"),
     };
-    println!("\n{}", paint(color::HEADING, heading));
+    say!("\n{}", paint(color::HEADING, heading));
     for (title, results) in [(tr!("Sounds", "Sounds", "Sons"), &sound_results), (tr!("Images", "Bilder", "Images"), &image_results)] {
         let before: usize = results.iter().map(|(_, r)| r.before).sum();
         let after: usize = results.iter().map(|(_, r)| r.after).sum();
         let converted = results.iter().filter(|(_, r)| r.replacement.is_some()).count();
-        println!(
+        say!(
             "  {} {:>9} -> {}{}   {}",
             paint(color::BOLD, format!("{title:11}")),
             mb(before),
@@ -800,14 +1041,15 @@ fn main() -> Result<()> {
     }
     let file_before = std::fs::metadata(&args.table)?.len() as usize;
     let added = &table_fixes.added;
-    let file_after = if replacements.is_empty() && added.is_empty() {
+    let changed = !replacements.is_empty() || !added.is_empty() || !removed.is_empty();
+    let file_after = if !changed {
         file_before
     } else if args.analyse {
-        file.to_bytes(&replacements, added)?.len()
+        file.to_bytes(&replacements, added, &removed)?.len()
     } else {
-        file.write(&output, &replacements, added)?
+        file.write(&output, &replacements, added, &removed)?
     };
-    println!(
+    say!(
         "  {} {:>9} -> {}{}",
         paint(color::BOLD, format!("{:11}", tr!("VPX file", "VPX-Datei", "Fichier VPX"))),
         mb(file_before),
@@ -816,15 +1058,51 @@ fn main() -> Result<()> {
     );
 
     if args.analyse {
-        println!("\n{}", paint(color::NOTE, tr!("Analysis only (-a): nothing written.", "Nur Analyse (-a): nichts geschrieben.", "Analyse seule (-a) : rien n'a été écrit.")));
-    } else if replacements.is_empty() && added.is_empty() {
-        println!("\n{}", paint(color::NOTE, tr!("Nothing to optimize, no file written.", "Nichts zu optimieren, keine Datei geschrieben.", "Rien à optimiser, aucun fichier écrit.")));
+        say!("\n{}", paint(color::NOTE, tr!("Analysis only (-a): nothing written.", "Nur Analyse (-a): nichts geschrieben.", "Analyse seule (-a) : rien n'a été écrit.")));
+    } else if !changed {
+        say!("\n{}", paint(color::NOTE, tr!("Nothing to optimize in the table.", "Im Tisch nichts zu optimieren.", "Rien à optimiser dans la table.")));
     } else if args.backup {
         swap_names(&args.table, &old, &output)?;
-        println!("\n{} {}", paint(color::GOOD_BOLD, tr!("Original renamed:", "Original umbenannt:", "Original renommé :")), paint(color::NAME, old.display()));
-        println!("{} {}", paint(color::GOOD_BOLD, tr!("Written:", "Geschrieben:", "Écrit :")), paint(color::NAME, args.table.display()));
+        say!("\n{} {}", paint(color::GOOD_BOLD, tr!("Original renamed:", "Original umbenannt:", "Original renommé :")), paint(color::NAME, old.display()));
+        say!("{} {}", paint(color::GOOD_BOLD, tr!("Written:", "Geschrieben:", "Écrit :")), paint(color::NAME, args.table.display()));
     } else {
-        println!("\n{} {}", paint(color::GOOD_BOLD, tr!("Written:", "Geschrieben:", "Écrit :")), paint(color::NAME, output.display()));
+        say!("\n{} {}", paint(color::GOOD_BOLD, tr!("Written:", "Geschrieben:", "Écrit :")), paint(color::NAME, output.display()));
     }
-    Ok(())
+    let written = (!args.analyse && changed).then(|| if args.backup { args.table.clone() } else { output.clone() });
+    // The table is done: a backglass that fails is reported, not an error of the table
+    let backglass = process_backglass(args, &output, &old, changed).unwrap_or_else(|e| {
+        say!("  {}", paint(color::ERROR, format!("directb2s: {e:#}")));
+        json!({ "error": format!("{e:#}") })
+    });
+
+    let sizes = |results: &[(PathBuf, AssetResult)]| {
+        json!({
+            "before": results.iter().map(|(_, r)| r.before).sum::<usize>(),
+            "after": results.iter().map(|(_, r)| r.after).sum::<usize>(),
+            "count": results.len(),
+            "converted": results.iter().filter(|(_, r)| r.replacement.is_some()).count(),
+        })
+    };
+    let severity = |s| match s {
+        Severity::Error => "error",
+        Severity::Warning => "warning",
+        Severity::Info => "info",
+    };
+    Ok(json!({
+        "table": args.table,
+        "status": "ok",
+        "format_version": version,
+        "written": written,
+        "findings": findings.iter().map(|i| json!({
+            "severity": severity(i.severity),
+            "text": i.text,
+            "fixable": fixed_items.iter().any(|f| std::ptr::eq(*f, *i)),
+        })).collect::<Vec<_>>(),
+        "counts": { "errors": errors, "warnings": warnings, "notes": infos, "fixed_errors": fixed_errors, "fixed_warnings": fixed_warnings, "fixed_notes": fixed_infos },
+        "sizes": { "sounds": sizes(&sound_results), "images": sizes(&image_results), "file": { "before": file_before, "after": file_after } },
+        "removed": assets_plan.removed.iter().map(|r| json!({ "kind": if r.sound { "sound" } else { "image" }, "name": r.name, "bytes": r.bytes, "merged_into": r.into })).collect::<Vec<_>>(),
+        "resized": image_results.iter().filter_map(|(_, r)| r.resized.map(|(from, to)| json!({ "name": r.name, "from": [from.0, from.1], "to": [to.0, to.1] }))).collect::<Vec<_>>(),
+        "directb2s": backglass,
+        "table_fix_problem": table_fix_problem,
+    }))
 }
