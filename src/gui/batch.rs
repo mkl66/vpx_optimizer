@@ -79,6 +79,36 @@ pub enum Msg {
     Finished,
 }
 
+/// The sums above the list
+pub struct Sums {
+    /// Analysed tables, and their size and saving without the backglasses
+    pub tables: usize,
+    pub table_size: f64,
+    pub table_saved: f64,
+    /// The backglasses the optimization makes smaller, and their size and saving.
+    /// None when no backglass was analysed
+    pub backglass: Option<(usize, f64, f64)>,
+}
+
+pub fn sums(rows: &[Row]) -> Sums {
+    let mut s = Sums { tables: 0, table_size: 0.0, table_saved: 0.0, backglass: None };
+    // Rows of an older version hold the saving of a backglass but not its size: they cannot be split
+    // into table and backglass, and count again once they are analysed
+    for r in rows.iter().filter(|r| r.saved.is_some() && (r.backglass.is_none() || r.backglass_old.is_some())) {
+        let saved = r.backglass.unwrap_or(0.0);
+        s.tables += 1;
+        s.table_size += r.old.unwrap_or(0.0) - r.backglass_old.unwrap_or(0.0);
+        s.table_saved += r.saved.unwrap_or(0.0) - saved;
+        if let Some(size) = r.backglass_old {
+            let b = s.backglass.get_or_insert((0, 0.0, 0.0));
+            if saved > 0.0 {
+                *b = (b.0 + 1, b.1 + size, b.2 + saved);
+            }
+        }
+    }
+    s
+}
+
 // ---------------------------------------------------------------------------------------------
 // CSV
 
@@ -160,6 +190,10 @@ pub fn write_csv(path: &Path, rows: &[Row], comma: bool) -> std::io::Result<()> 
         let s = format!("{:.1}", v / MB);
         if comma { s.replace('.', ",") } else { s }
     };
+    let fine = |v: f64| {
+        let s = format!("{:.3}", v / MB);
+        if comma { s.replace('.', ",") } else { s }
+    };
     let q = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
     let mut sorted: Vec<&Row> = rows.iter().collect();
     sorted.sort_by_key(|r| r.name.to_lowercase());
@@ -185,9 +219,9 @@ pub fn write_csv(path: &Path, rows: &[Row], comma: bool) -> std::io::Result<()> 
             r.path.display().to_string(),
             r.options.clone(),
             opt(r.assets),
-            opt(r.backglass),
+            r.backglass.map(fine).unwrap_or_default(),
             r.vbs.clone(),
-            opt(r.backglass_old),
+            r.backglass_old.map(fine).unwrap_or_default(),
         ];
         out.push_str(&fields.iter().map(|f| q(f)).collect::<Vec<_>>().join(";"));
         out.push_str("\r\n");
@@ -678,4 +712,26 @@ pub fn fix_scripts(job: ScriptJob, stop: Arc<AtomicBool>, tx: Sender<Msg>) {
     };
     let _ = tx.send(Msg::Status(summary));
     let _ = tx.send(Msg::Finished);
+}
+
+#[cfg(test)]
+mod sum_tests {
+    use super::*;
+
+    fn row(old: f64, saved: f64, backglass: Option<f64>, backglass_old: Option<f64>) -> Row {
+        Row { name: String::new(), stamp: NaiveDateTime::default(), old: Some(old), new: None, saved: Some(saved), status: "OK".into(), analysed: String::new(), nvoffset: String::new(), vbs: String::new(), options: String::new(), assets: None, backglass, backglass_old, path: PathBuf::new() }
+    }
+
+    #[test]
+    fn only_backglasses_that_get_smaller_count() {
+        let s = sums(&[
+            row(100.0, 15.0, Some(5.0), Some(30.0)),
+            row(50.0, 0.0, Some(0.0), Some(20.0)),
+            row(40.0, 4.0, None, None),
+            // Analysed by an older version: the size of the backglass is missing
+            row(80.0, 9.0, Some(3.0), None),
+        ]);
+        assert_eq!((s.tables, s.table_size, s.table_saved), (3, 140.0, 14.0));
+        assert_eq!(s.backglass, Some((1, 30.0, 5.0)));
+    }
 }

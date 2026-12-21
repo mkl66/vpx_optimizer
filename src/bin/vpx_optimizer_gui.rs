@@ -557,15 +557,12 @@ impl App {
         self.run_bar(ui, self.t("Analyse", "Analysieren", "Analyser"), can, App::start_analyse);
         ui.separator();
 
-        let ok: Vec<&Row> = self.rows.iter().filter(|r| r.saved.is_some()).collect();
         if !self.rows.is_empty() {
-            // (size before, saved) of the tables without their backglass, and of the backglasses
-            let table = ok.iter().fold((0.0, 0.0), |a, r| (a.0 + r.old.unwrap_or(0.0) - r.backglass_old.unwrap_or(0.0), a.1 + r.saved.unwrap_or(0.0) - r.backglass.unwrap_or(0.0)));
-            let backglass = ok.iter().fold((0.0, 0.0), |a, r| (a.0 + r.backglass_old.unwrap_or(0.0), a.1 + r.backglass.unwrap_or(0.0)));
-            let backglasses = ok.iter().filter(|r| r.backglass_old.is_some()).count();
+            let sums = batch::sums(&self.rows);
             let failed = self.rows.iter().filter(|r| r.status.starts_with("Fehler")).count();
-            // Without '--directb2s' the analysis does not look at the backglasses
-            let both = [Some(table), (backglasses > 0).then_some(backglass)];
+            // (size, saved) of the tables and of the backglasses that get smaller
+            let both = [Some((sums.table_size, sums.table_saved)), sums.backglass.map(|b| (b.1, b.2))];
+            let counts = [sums.tables, sums.backglass.map_or(0, |b| b.0)];
             let sizes = |value: fn((f64, f64)) -> f64| both.map(|sums| self.size(sums.map(value)));
             let percent = both.map(|sums| match sums {
                 Some((old, saved)) if old > 0.0 => {
@@ -577,7 +574,7 @@ impl App {
             let chip = |ui: &mut egui::Ui, caption: &str, values: &[String; 2], color| theme::stacked_chip(ui, caption, None, [&values[0], &values[1]], color);
             ui.horizontal_top(|ui| {
                 let names = [format!("{}:", self.t("Tables", "Tische", "Tables")), self.t("Backglasses:", "Backglasses:", "Backglass :").to_string()];
-                theme::stacked_chip(ui, "", Some([&names[0], &names[1]]), [&ok.len().to_string(), &backglasses.to_string()], theme::teal());
+                theme::stacked_chip(ui, "", Some([&names[0], &names[1]]), [&counts[0].to_string(), &counts[1].to_string()], theme::teal());
                 chip(ui, self.t("Size", "Größe", "Taille"), &sizes(|s| s.0), theme::cyan());
                 chip(ui, self.t("Optimized", "Optimiert", "Optimisé"), &sizes(|s| s.0 - s.1), theme::pink());
                 chip(ui, self.t("Saved", "Eingespart", "Économie"), &sizes(|s| s.1), theme::green());
