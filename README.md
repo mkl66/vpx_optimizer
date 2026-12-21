@@ -165,6 +165,10 @@ The button **NVOffset remove** on the analysis tab comments out the `NVOffset` c
 folder (`vpx_optimizer --nvoffset-only`, nothing else is changed), keeps the originals as `(old).vpx` and marks the
 tables as cleaned in `analyze.csv`.
 
+The button **VBS embed** next to it writes every `<name>.vbs` of the folder into its table `<name>.vpx` and then deletes
+the `.vbs` (`vpx_optimizer --embed-vbs`, nothing else is changed). The written table is checked before anything is
+replaced or deleted; the originals are kept as `(old).vpx`.
+
 The GUI has three tabs, the first two replace the PowerShell scripts `VPX-Ersparnis.ps1` and `VPX-Optimieren.ps1`:
 
 - **Analysis:** analyses all tables of a folder (optionally with subfolders) and keeps the result in `analyze.csv` in

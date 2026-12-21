@@ -1025,6 +1025,19 @@ pub fn nvoffset(file: &VpxFile) -> NvOffset {
     if r.data.windows(note.len()).any(|w| w == note) { NvOffset::Removed } else { NvOffset::Unused }
 }
 
+/// The change that makes 'script' the table's script, for '--embed-vbs'.
+/// None if the table has no script record; Some(None) if it holds this script already
+pub fn replace_script(file: &VpxFile, script: &[u8]) -> Option<Option<Change>> {
+    let game_data = file.stream(GD).map(|d| records(d, 0)).unwrap_or_default();
+    let r = find(&game_data, b"CODE")?;
+    if r.data == script {
+        return Some(None);
+    }
+    let mut bytes = (script.len() as i32).to_le_bytes().to_vec();
+    bytes.extend_from_slice(script);
+    Some(Some(Change::Patch { stream: GD.to_string(), offset: r.offset - 4, len: 4 + r.data.len(), bytes }))
+}
+
 /// What a timer Sub does, when it does not change the game
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum TimerUse {

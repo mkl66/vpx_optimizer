@@ -13,7 +13,7 @@ mod metal;
 #[path = "../gui/theme.rs"]
 mod theme;
 
-use batch::{AnalyseJob, Lang, Msg, NvOffsetJob, OptRow, OptimizeJob, Row, tr};
+use batch::{AnalyseJob, Lang, Msg, OptRow, OptimizeJob, Row, ScriptFix, ScriptJob, tr};
 use eframe::egui;
 use eframe::egui::RichText;
 use std::io::Read;
@@ -340,10 +340,10 @@ impl App {
         std::thread::spawn(move || batch::analyse(job, stop, tx));
     }
 
-    fn start_nvoffset(&mut self) {
-        let job = NvOffsetJob { exe: optimizer_path(), dir: PathBuf::from(self.path.trim()), recurse: self.a_recurse, comma: self.comma(), lang: self.lang };
+    fn start_script_fix(&mut self, fix: ScriptFix) {
+        let job = ScriptJob { fix, exe: optimizer_path(), dir: PathBuf::from(self.path.trim()), recurse: self.a_recurse, comma: self.comma(), lang: self.lang };
         let (tx, stop) = self.begin();
-        std::thread::spawn(move || batch::remove_nvoffset(job, stop, tx));
+        std::thread::spawn(move || batch::fix_scripts(job, stop, tx));
     }
 
     fn start_optimize(&mut self) {
@@ -442,7 +442,15 @@ impl App {
                         "Met 'NVOffset' en commentaire dans le script de toutes les tables du dossier. Les originaux restent en '(old).vpx'.",
                     );
                     if theme::hinted_action_button(ui, can_start, "NVOffset remove", hint) {
-                        self.start_nvoffset();
+                        self.start_script_fix(ScriptFix::NvOffset);
+                    }
+                    let hint = self.t(
+                        "Writes the .vbs files of the folder into their tables and deletes them. The originals are kept as '(old).vpx'.",
+                        "Übernimmt die .vbs-Dateien des Verzeichnisses in ihre Tische und löscht sie. Die Originale bleiben als '(old).vpx' erhalten.",
+                        "Intègre les fichiers .vbs du dossier dans leurs tables et les supprime. Les originaux restent en '(old).vpx'.",
+                    );
+                    if theme::hinted_action_button(ui, can_start, "VBS embed", hint) {
+                        self.start_script_fix(ScriptFix::Vbs);
                     }
                 }
                 ui.label(RichText::new(&self.status).color(theme::yellow()));
@@ -566,9 +574,9 @@ impl App {
                 }
             });
         }
-        let headers = [self.t("Table", "Tisch", "Table"), self.t("Date", "Datum", "Date"), self.t("Size", "Größe", "Taille"), self.t("New size", "Neue Größe", "Nouvelle taille"), self.t("Saved", "Eingespart", "Économie"), "%", "Assets", "Backglass", "Status", "NVOffset"];
+        let headers = [self.t("Table", "Tisch", "Table"), self.t("Date", "Datum", "Date"), self.t("Size", "Größe", "Taille"), self.t("New size", "Neue Größe", "Nouvelle taille"), self.t("Saved", "Eingespart", "Économie"), "%", "Assets", "Backglass", "Status", "NVOffset", "VBS"];
         egui::ScrollArea::both().id_salt("rows").auto_shrink([false, false]).show(ui, |ui| {
-            egui::Grid::new("rows_grid").striped(true).num_columns(10).spacing([16.0, 5.0]).show(ui, |ui| {
+            egui::Grid::new("rows_grid").striped(true).num_columns(11).spacing([16.0, 5.0]).show(ui, |ui| {
                 let hints = [
                     ("Assets", self.t("Size of the unused and duplicate sounds and images (part of the saving)", "Größe der unbenutzten und doppelten Sounds und Bilder (Teil der Ersparnis)", "Taille des sons et images inutilisés et en double (inclus dans l'économie)")),
                     ("Backglass", self.t("Saved by compressing the .directb2s (part of the saving)", "Durch Komprimieren der .directb2s eingespart (Teil der Ersparnis)", "Économie sur le .directb2s compressé (inclus dans l'économie)")),
@@ -602,6 +610,8 @@ impl App {
                     ui.label(RichText::new(&r.status).color(status));
                     let mark = if r.nvoffset.starts_with("Fehler") { theme::red() } else { theme::green() };
                     ui.label(RichText::new(&r.nvoffset).color(mark));
+                    let mark = if r.vbs.starts_with("Fehler") { theme::red() } else { theme::green() };
+                    ui.label(RichText::new(&r.vbs).color(mark));
                     ui.end_row();
                 }
             });

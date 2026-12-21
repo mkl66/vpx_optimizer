@@ -42,6 +42,8 @@ pub struct Row {
     pub analysed: String,
     /// Set by 'NVOffset remove': cleaned, or why not
     pub nvoffset: String,
+    /// Set by 'VBS embed': embedded, or why not
+    pub vbs: String,
     /// Program version and options of the analysis: with others the table is analysed again
     pub options: String,
     /// Size of the unused and duplicate assets; None when they were not looked for
@@ -122,6 +124,7 @@ pub fn read_csv(path: &Path) -> Vec<Row> {
     };
     let analysed = col("Analysiert am");
     let nvoffset = col("NVOffset");
+    let vbs = col("VBS");
     let options = col("Optionen");
     let assets = col("Assets (MB)");
     let backglass = col("Backglass (MB)");
@@ -138,6 +141,7 @@ pub fn read_csv(path: &Path) -> Vec<Row> {
                 status: r[status].clone(),
                 analysed: analysed.and_then(|a| r.get(a)).cloned().unwrap_or_default(),
                 nvoffset: nvoffset.and_then(|a| r.get(a)).cloned().unwrap_or_default(),
+                vbs: vbs.and_then(|a| r.get(a)).cloned().unwrap_or_default(),
                 options: options.and_then(|a| r.get(a)).cloned().unwrap_or_default(),
                 assets: assets.and_then(|a| r.get(a)).and_then(|v| mb_field(v)),
                 backglass: backglass.and_then(|a| r.get(a)).and_then(|v| mb_field(v)),
@@ -156,7 +160,7 @@ pub fn write_csv(path: &Path, rows: &[Row], comma: bool) -> std::io::Result<()> 
     let mut sorted: Vec<&Row> = rows.iter().collect();
     sorted.sort_by_key(|r| r.name.to_lowercase());
     let mut out = String::from("\u{feff}");
-    out.push_str(&["Tisch", "Zeitstempel", "Größe alt (MB)", "Größe neu (MB)", "Eingespart (MB)", "Prozent", "Status", "Analysiert am", "NVOffset", "Pfad", "Optionen", "Assets (MB)", "Backglass (MB)"].map(q).join(";"));
+    out.push_str(&["Tisch", "Zeitstempel", "Größe alt (MB)", "Größe neu (MB)", "Eingespart (MB)", "Prozent", "Status", "Analysiert am", "NVOffset", "Pfad", "Optionen", "Assets (MB)", "Backglass (MB)", "VBS"].map(q).join(";"));
     out.push_str("\r\n");
     for r in sorted {
         let opt = |v: Option<f64>| v.map(num).unwrap_or_default();
@@ -178,6 +182,7 @@ pub fn write_csv(path: &Path, rows: &[Row], comma: bool) -> std::io::Result<()> 
             r.options.clone(),
             opt(r.assets),
             opt(r.backglass),
+            r.vbs.clone(),
         ];
         out.push_str(&fields.iter().map(|f| q(f)).collect::<Vec<_>>().join(";"));
         out.push_str("\r\n");
@@ -371,9 +376,11 @@ pub fn analyse(job: AnalyseJob, stop: Arc<AtomicBool>, tx: Sender<Msg>) {
         let Some(stamp) = file_stamp(table) else { continue };
         // Keep the mark, unless a new version of the table calls NVOffset again
         let nvoffset = db.get(*table).filter(|_| !out.contains("Script calls 'NVOffset'")).map(|r| r.nvoffset.clone()).unwrap_or_default();
+        // Keep the mark, unless there is a new '.vbs' file next to the table
+        let vbs = db.get(*table).filter(|_| !table.with_extension("vbs").exists()).map(|r| r.vbs.clone()).unwrap_or_default();
         db.insert(
             (*table).clone(),
-            Row { name, stamp, old: Some(old), new, saved, status, analysed: Local::now().format(TIME_FORMAT).to_string(), nvoffset, options: key.clone(), assets: parse_assets(&out).filter(|_| ok), backglass: backglass.filter(|_| ok).map(|(o, n)| (o - n).max(0.0)), path: (*table).clone() },
+            Row { name, stamp, old: Some(old), new, saved, status, analysed: Local::now().format(TIME_FORMAT).to_string(), nvoffset, vbs, options: key.clone(), assets: parse_assets(&out).filter(|_| ok), backglass: backglass.filter(|_| ok).map(|(o, n)| (o - n).max(0.0)), path: (*table).clone() },
         );
         let rows: Vec<Row> = db.values().cloned().collect();
         if let Err(e) = write_csv(&csv, &rows, job.comma) {
@@ -542,9 +549,16 @@ pub fn optimize(job: OptimizeJob, stop: Arc<AtomicBool>, tx: Sender<Msg>) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// NVOffset remove
+// NVOffset remove and VBS embed
 
-pub struct NvOffsetJob {
+#[derive(Clone, Copy, PartialEq)]
+pub enum ScriptFix {
+    NvOffset,
+    Vbs,
+}
+
+pub struct ScriptJob {
+    pub fix: ScriptFix,
     pub exe: PathBuf,
     pub dir: PathBuf,
     pub recurse: bool,
@@ -552,17 +566,24 @@ pub struct NvOffsetJob {
     pub lang: Lang,
 }
 
-pub fn remove_nvoffset(job: NvOffsetJob, stop: Arc<AtomicBool>, tx: Sender<Msg>) {
+pub fn fix_scripts(job: ScriptJob, stop: Arc<AtomicBool>, tx: Sender<Msg>) {
     let l = job.lang;
+    let (option, label) = match job.fix {
+        ScriptFix::NvOffset => ("--nvoffset-only", "NVOffset"),
+        ScriptFix::Vbs => ("--embed-vbs", "VBS"),
+    };
     let csv = job.dir.join(CSV_NAME);
     let mut db: HashMap<PathBuf, Row> = read_csv(&csv).into_iter().map(|r| (r.path.clone(), r)).collect();
     let mut tables = Vec::new();
     collect_tables(&job.dir, job.recurse, true, &mut tables);
     // The backups stay as they are
     tables.retain(|p| !p.file_stem().is_some_and(|s| s.to_string_lossy().to_lowercase().ends_with("(old)")));
+    if job.fix == ScriptFix::Vbs {
+        tables.retain(|p| p.with_extension("vbs").exists());
+    }
     tables.sort();
-    let args = vec!["--nvoffset-only".to_string(), "--no-color".to_string()];
-    let (mut checked, mut cleaned, mut before, mut errors) = (0, 0, 0, 0);
+    let args = vec![option.to_string(), "--no-color".to_string()];
+    let (mut checked, mut changed, mut before, mut errors) = (0, 0, 0, 0);
     for (i, table) in tables.iter().enumerate() {
         if stop.load(Ordering::Relaxed) {
             break;
@@ -574,10 +595,16 @@ pub fn remove_nvoffset(job: NvOffsetJob, stop: Arc<AtomicBool>, tx: Sender<Msg>)
         // Not killed by the stop button: a table is either changed completely or not at all
         let (ok, out, _) = run(&job.exe, &args, table, &AtomicBool::new(false), &tx);
         checked += 1;
-        let has = |state: &str| out.lines().any(|line| line.starts_with(&format!("NVOffset: {state}")));
-        let mark = if ok && (has("removed") || has("already-removed")) {
+        let has = |state: &str| out.lines().any(|line| line.starts_with(&format!("{label}: {state}")));
+        let mark = if !ok {
+            errors += 1;
+            format!("Fehler: {}", last_line(&out))
+        } else if job.fix == ScriptFix::Vbs && (has("embedded") || has("identical")) {
+            changed += 1;
+            tr(l, "embedded", "übernommen", "intégré").to_string()
+        } else if job.fix == ScriptFix::NvOffset && (has("removed") || has("already-removed")) {
             if has("removed") {
-                cleaned += 1;
+                changed += 1;
             } else {
                 before += 1;
             }
@@ -587,11 +614,8 @@ pub fn remove_nvoffset(job: NvOffsetJob, stop: Arc<AtomicBool>, tx: Sender<Msg>)
             } else {
                 done.to_string()
             }
-        } else if ok {
-            continue;
         } else {
-            errors += 1;
-            format!("Fehler: {}", last_line(&out))
+            continue;
         };
         let size = std::fs::metadata(table).map(|m| m.len() as f64).ok();
         let new_stamp = file_stamp(table);
@@ -605,18 +629,22 @@ pub fn remove_nvoffset(job: NvOffsetJob, stop: Arc<AtomicBool>, tx: Sender<Msg>)
             status: String::new(),
             analysed: String::new(),
             nvoffset: String::new(),
+            vbs: String::new(),
             options: String::new(),
             assets: None,
             backglass: None,
             path: table.clone(),
         });
-        // One changed line: an analysis that was up to date still is
+        // Only the script changed: an analysis that was up to date still is
         if Some(row.stamp) == old_stamp {
             if let Some(s) = new_stamp {
                 row.stamp = s;
             }
         }
-        row.nvoffset = mark;
+        match job.fix {
+            ScriptFix::NvOffset => row.nvoffset = mark,
+            ScriptFix::Vbs => row.vbs = mark,
+        }
         let rows: Vec<Row> = db.values().cloned().collect();
         if let Err(e) = write_csv(&csv, &rows, job.comma) {
             let _ = tx.send(Msg::Status(format!("{}: {e}", csv.display())));
@@ -627,12 +655,21 @@ pub fn remove_nvoffset(job: NvOffsetJob, stop: Arc<AtomicBool>, tx: Sender<Msg>)
         sort_rows(&mut view);
         let _ = tx.send(Msg::Rows(view));
     }
-    let _ = tx.send(Msg::Status(format!(
-        "NVOffset: {checked} {}, {cleaned} {}, {before} {}, {errors} {}",
-        tr(l, "tables checked", "Tische geprüft", "tables vérifiées"),
-        tr(l, "cleaned", "bereinigt", "nettoyées"),
-        tr(l, "were cleaned before", "waren schon bereinigt", "déjà nettoyées"),
-        tr(l, "errors", "Fehler", "erreurs"),
-    )));
+    let summary = match job.fix {
+        ScriptFix::NvOffset => format!(
+            "NVOffset: {checked} {}, {changed} {}, {before} {}, {errors} {}",
+            tr(l, "tables checked", "Tische geprüft", "tables vérifiées"),
+            tr(l, "cleaned", "bereinigt", "nettoyées"),
+            tr(l, "were cleaned before", "waren schon bereinigt", "déjà nettoyées"),
+            tr(l, "errors", "Fehler", "erreurs"),
+        ),
+        ScriptFix::Vbs => format!(
+            "VBS: {checked} {}, {changed} {}, {errors} {}",
+            tr(l, "tables with a .vbs file", "Tische mit .vbs-Datei", "tables avec un fichier .vbs"),
+            tr(l, "embedded", "übernommen", "intégrés"),
+            tr(l, "errors", "Fehler", "erreurs"),
+        ),
+    };
+    let _ = tx.send(Msg::Status(summary));
     let _ = tx.send(Msg::Finished);
 }

@@ -18,14 +18,16 @@ fn main() {
             _ => {}
         }
     }
+    for fix in [batch::ScriptFix::NvOffset, batch::ScriptFix::Vbs] {
     let (tx, rx) = channel();
-    batch::remove_nvoffset(batch::NvOffsetJob { exe: exe.clone(), dir: dir.clone(), recurse: false, comma: true, lang: batch::Lang::German }, stop.clone(), tx);
+    batch::fix_scripts(batch::ScriptJob { fix, exe: exe.clone(), dir: dir.clone(), recurse: false, comma: true, lang: batch::Lang::German }, stop.clone(), tx);
     for m in rx.try_iter() {
         match m {
             batch::Msg::Status(s) => println!("status: {s}"),
-            batch::Msg::Rows(r) => for x in r { println!("  {} nvoffset '{}'", x.name, x.nvoffset) },
+            batch::Msg::Rows(r) => for x in r { println!("  {} nvoffset '{}' vbs '{}'", x.name, x.nvoffset, x.vbs) },
             _ => {}
         }
+    }
     }
     let (tx, rx) = channel();
     let job = batch::OptimizeJob { exe, dir, recurse: false, threshold_mb: threshold, backup: false, extra: vec![], lang: batch::Lang::German };

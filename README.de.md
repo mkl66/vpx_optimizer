@@ -166,6 +166,10 @@ Der Knopf **NVOffset remove** im Reiter Analyse kommentiert die `NVOffset`-Aufru
 Verzeichnisses aus (`vpx_optimizer --nvoffset-only`, sonst wird nichts geändert), behält die Originale als `(old).vpx`
 und markiert die Tische in `analyze.csv` als bereinigt.
 
+Der Knopf **VBS embed** daneben übernimmt jede `<Name>.vbs` des Verzeichnisses in ihren Tisch `<Name>.vpx` und löscht
+danach die `.vbs` (`vpx_optimizer --embed-vbs`, sonst wird nichts geändert). Der geschriebene Tisch wird geprüft, bevor
+etwas ersetzt oder gelöscht wird; die Originale bleiben als `(old).vpx` erhalten.
+
 Die Oberfläche hat drei Reiter; die ersten beiden ersetzen die PowerShell-Scripte `VPX-Ersparnis.ps1` und `VPX-Optimieren.ps1`:
 
 - **Analyse:** analysiert alle Tische eines Verzeichnisses (auf Wunsch mit Unterverzeichnissen) und legt das Ergebnis als

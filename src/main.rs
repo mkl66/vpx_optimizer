@@ -120,6 +120,10 @@ struct Args {
     /// keeps its name, the original stays as '<name> (old).vpx' if that does not exist yet
     #[arg(long, conflicts_with_all = ["output", "backup"])]
     nvoffset_only: bool,
+    /// Only write the '.vbs' file next to the table into the table and delete the '.vbs' (nothing else is
+    /// changed). The table keeps its name, the original stays as '<name> (old).vpx' if that does not exist yet
+    #[arg(long, conflicts_with_all = ["output", "backup", "nvoffset_only"])]
+    embed_vbs: bool,
     /// Only recompute the checksum (GameStg/MAC) and compare it with the stored one
     #[arg(long, hide = true)]
     check_mac: bool,
@@ -139,7 +143,7 @@ struct Args {
     #[arg(long)]
     directb2s: bool,
     /// Machine readable output (JSON) instead of text
-    #[arg(long, conflicts_with_all = ["nvoffset_only", "check_mac"])]
+    #[arg(long, conflicts_with_all = ["nvoffset_only", "embed_vbs", "check_mac"])]
     json: bool,
     /// Also list the notes (info) of the audit and every conversion
     #[arg(short, long)]
@@ -175,6 +179,7 @@ fn german_help(cmd: clap::Command) -> clap::Command {
         ("no_table_fixes", "Die VPX-eigenen Korrekturen an Tisch und Objekten nicht anwenden (nur Sounds und Bilder)"),
         ("ball_mapping", "Auch die veraltete 'spherical mapping' der Kugel abschalten (ändert das Aussehen der Kugel)"),
         ("nvoffset_only", "Nur die 'NVOffset'-Aufrufe im Script auskommentieren; der Tisch behält seinen Namen, das Original bleibt als '(old).vpx', falls es das noch nicht gibt"),
+        ("embed_vbs", "Nur die '.vbs'-Datei neben dem Tisch in den Tisch übernehmen und die '.vbs' löschen; der Tisch behält seinen Namen, das Original bleibt als '(old).vpx', falls es das noch nicht gibt"),
         ("no_color", "Ausgabe ohne Farben"),
         ("verbose", "Auch die Hinweise (Info) des Audits und jede Umwandlung einzeln auflisten"),
         ("german", "Ausgabe auf Deutsch"),
@@ -212,6 +217,7 @@ fn french_help(cmd: clap::Command) -> clap::Command {
         ("no_table_fixes", "Ne pas appliquer les corrections propres à VPX sur la table et les objets (seulement sons et images)"),
         ("ball_mapping", "Désactiver aussi l'ancien 'spherical mapping' de la bille (change l'aspect de la bille)"),
         ("nvoffset_only", "Seulement mettre en commentaire les appels 'NVOffset' du script ; la table garde son nom, l'original reste en '(old).vpx' s'il n'existe pas encore"),
+        ("embed_vbs", "Seulement intégrer dans la table le fichier '.vbs' placé à côté, puis supprimer le '.vbs' ; la table garde son nom, l'original reste en '(old).vpx' s'il n'existe pas encore"),
         ("no_color", "Sortie sans couleurs"),
         ("verbose", "Lister aussi les remarques (info) de l'audit et chaque conversion"),
         ("german", "Sortie en allemand"),
@@ -606,6 +612,69 @@ fn nvoffset_only(args: &Args, file: &vpx::VpxFile) -> Result<()> {
     Ok(())
 }
 
+/// The script of a '.vbs' file as it goes into the table
+fn sidecar_script(path: &Path) -> Result<Vec<u8>> {
+    let mut script = std::fs::read(path).with_context(|| path.display().to_string())?;
+    if script.starts_with(&[0xFF, 0xFE]) || script.starts_with(&[0xFE, 0xFF]) {
+        bail!(tr!("'{}' is stored as UTF-16, save it as ANSI or UTF-8", "'{}' ist als UTF-16 gespeichert, bitte als ANSI oder UTF-8 speichern", "'{}' est enregistré en UTF-16, l'enregistrer en ANSI ou UTF-8", path.display()));
+    }
+    if script.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        script.drain(..3);
+    }
+    if script.trim_ascii().is_empty() {
+        bail!(tr!("'{}' is empty", "'{}' ist leer", "'{}' est vide", path.display()));
+    }
+    Ok(script)
+}
+
+/// --embed-vbs. The first word after 'VBS:' of the output is read by the GUI, do not translate
+fn embed_vbs(args: &Args) -> Result<()> {
+    let vbs = args.table.with_extension("vbs");
+    if !vbs.exists() {
+        say!("VBS: none");
+        return Ok(());
+    }
+    let script = sidecar_script(&vbs)?;
+    let file = vpx::VpxFile::read(&args.table)?;
+    let change = audit::replace_script(&file, &script).ok_or_else(|| anyhow::anyhow!(tr!("no script in the table", "kein Script im Tisch", "pas de script dans la table")))?;
+    if args.analyse {
+        say!("VBS: found");
+        return Ok(());
+    }
+    let delete = || std::fs::remove_file(&vbs).with_context(|| vbs.display().to_string());
+    let Some(change) = change else {
+        delete()?;
+        say!("VBS: identical (the table holds this script already, '{}' deleted)", vbs.display());
+        return Ok(());
+    };
+    let item = Item::new(Severity::Error, "VBS".to_string()).with_fix(vec![change]);
+    let fixes = table_fixes(&file, std::iter::once(&item)).map_err(|why| anyhow::anyhow!(why))?;
+    let temporary = temporary_output(&args.table);
+    file.write(&temporary, &fixes.replacements, &fixes.added, &Default::default())?;
+    // The '.vbs' is deleted, so first make sure the written table holds it
+    let written = vpx::VpxFile::read(&temporary)?;
+    let game_data = written.stream(GAME_DATA);
+    let holds = game_data.and_then(audit::script_of) == Some(script.as_slice())
+        && game_data.and_then(|gd| mac::compute(&written, gd, &HashMap::new())).is_some_and(|m| written.stream(MAC) == Some(&m[..]));
+    if !holds {
+        let _ = std::fs::remove_file(&temporary);
+        bail!(tr!("the written table does not pass the check, nothing changed", "der geschriebene Tisch besteht die Kontrolle nicht, nichts geändert", "la table écrite échoue au contrôle, rien n'a été modifié"));
+    }
+    let old = old_name(&args.table);
+    let original = if old.exists() {
+        // The original is kept already
+        std::fs::rename(&temporary, &args.table)
+            .with_context(|| tr!("'{}' cannot be written", "'{}' kann nicht geschrieben werden", "impossible d'écrire '{}'", args.table.display()))?;
+        String::new()
+    } else {
+        swap_names(&args.table, &old, &temporary)?;
+        format!(" (original: {})", old.display())
+    };
+    delete()?;
+    say!("VBS: embedded{original}");
+    Ok(())
+}
+
 fn percent(before: usize, after: usize) -> String {
     if before == 0 {
         return String::new();
@@ -759,6 +828,10 @@ fn process(args: &Args) -> Result<Value> {    // With -b the optimized table is 
     };
     if !args.analyse && std::path::absolute(&output)? == std::path::absolute(&args.table)? {
         bail!(tr!("The output must not be the table itself", "Die Ausgabe darf nicht der Tisch selbst sein", "La sortie ne doit pas être la table elle-même"));
+    }
+
+    if args.embed_vbs {
+        return embed_vbs(args).map(|()| Value::Null);
     }
 
     say!("{} {} ...", paint(color::DIM, tr!("Reading", "Lese", "Lecture de")), paint(color::NAME, args.table.display()));
