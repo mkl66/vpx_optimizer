@@ -175,7 +175,8 @@ Die Oberfläche hat drei Reiter; die ersten beiden ersetzen die PowerShell-Scrip
 - **Analyse:** analysiert alle Tische eines Verzeichnisses (auf Wunsch mit Unterverzeichnissen) und legt das Ergebnis als
   `analyze.csv` in diesem Verzeichnis ab (gleiches Format wie beim Script, nach jedem Tisch gespeichert; unveränderte
   Tische werden beim nächsten Lauf übersprungen). Die Ergebnisse stehen in einer scrollbaren Liste, nach eingesparten
-  Bytes absteigend sortiert.
+  Bytes absteigend sortiert. Tische, die ein Optimierungslauf optimiert hat, werden in `analyze.csv` vermerkt und fehlen
+  in der Liste, bis sie sich ändern.
 - **Optimierung:** optimiert die Tische eines Verzeichnisses, deren Ersparnis in `analyze.csv` über einer Schwelle (MB)
   liegt, auf Wunsch mit Backup (`(old).vpx`) und Überschreiben vorhandener `(optimized).vpx`.
 - **Einzelne Tische:** die Optionen des Kommandozeilenprogramms für gewählte Dateien.

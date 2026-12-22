@@ -52,6 +52,8 @@ pub struct Row {
     pub backglass: Option<f64>,
     /// Size of the backglass before; part of 'old'. None without backglass or option
     pub backglass_old: Option<f64>,
+    /// Set by an optimization run: time stamp of the table it wrote (see is_optimized)
+    pub optimized: Option<NaiveDateTime>,
     pub path: PathBuf,
 }
 
@@ -161,6 +163,7 @@ pub fn read_csv(path: &Path) -> Vec<Row> {
     let assets = col("Assets (MB)");
     let backglass = col("Backglass (MB)");
     let backglass_old = col("Backglass alt (MB)");
+    let optimized = col("Optimiert");
     rows[1..]
         .iter()
         .filter(|r| r.len() > file && !r[file].is_empty())
@@ -179,6 +182,7 @@ pub fn read_csv(path: &Path) -> Vec<Row> {
                 assets: assets.and_then(|a| r.get(a)).and_then(|v| mb_field(v)),
                 backglass: backglass.and_then(|a| r.get(a)).and_then(|v| mb_field(v)),
                 backglass_old: backglass_old.and_then(|a| r.get(a)).and_then(|v| mb_field(v)),
+                optimized: optimized.and_then(|a| r.get(a)).and_then(|v| NaiveDateTime::parse_from_str(v, TIME_FORMAT).ok()),
                 path: PathBuf::from(&r[file]),
             })
         })
@@ -198,7 +202,7 @@ pub fn write_csv(path: &Path, rows: &[Row], comma: bool) -> std::io::Result<()> 
     let mut sorted: Vec<&Row> = rows.iter().collect();
     sorted.sort_by_key(|r| r.name.to_lowercase());
     let mut out = String::from("\u{feff}");
-    out.push_str(&["Tisch", "Zeitstempel", "Größe alt (MB)", "Größe neu (MB)", "Eingespart (MB)", "Prozent", "Status", "Analysiert am", "NVOffset", "Pfad", "Optionen", "Assets (MB)", "Backglass (MB)", "VBS", "Backglass alt (MB)"].map(q).join(";"));
+    out.push_str(&["Tisch", "Zeitstempel", "Größe alt (MB)", "Größe neu (MB)", "Eingespart (MB)", "Prozent", "Status", "Analysiert am", "NVOffset", "Pfad", "Optionen", "Assets (MB)", "Backglass (MB)", "VBS", "Backglass alt (MB)", "Optimiert"].map(q).join(";"));
     out.push_str("\r\n");
     for r in sorted {
         let opt = |v: Option<f64>| v.map(num).unwrap_or_default();
@@ -222,6 +226,7 @@ pub fn write_csv(path: &Path, rows: &[Row], comma: bool) -> std::io::Result<()> 
             r.backglass.map(fine).unwrap_or_default(),
             r.vbs.clone(),
             r.backglass_old.map(fine).unwrap_or_default(),
+            r.optimized.map(|s| s.format(TIME_FORMAT).to_string()).unwrap_or_default(),
         ];
         out.push_str(&fields.iter().map(|f| q(f)).collect::<Vec<_>>().join(";"));
         out.push_str("\r\n");
@@ -341,8 +346,23 @@ fn parse_sizes(out: &str, title: &str) -> Option<(f64, f64)> {
     (t.len() >= 5 && t[2] == "->").then(|| Some((bytes_of(t[0], t[1])?, bytes_of(t[3], t[4])?)))?
 }
 
-pub fn sort_rows(rows: &mut [Row]) {
+fn sort_rows(rows: &mut [Row]) {
     rows.sort_by(|a, b| b.saved.unwrap_or(-1.0).total_cmp(&a.saved.unwrap_or(-1.0)));
+}
+
+/// An optimization run is done with this table: the file under its name is the optimized one
+/// (backup, or '(optimized).vpx' renamed onto it, which keeps the time stamp), or the original
+/// with its '(optimized).vpx' still beside it. A new version of the table counts again
+fn is_optimized(r: &Row) -> bool {
+    let Some(written) = r.optimized else { return false };
+    file_stamp(&r.path).is_some_and(|s| s == written || (s == r.stamp && sibling(&r.path, " (optimized).vpx").exists()))
+}
+
+/// The rows of the list: without the tables that are optimized already, the largest saving first
+pub fn visible(mut rows: Vec<Row>) -> Vec<Row> {
+    rows.retain(|r| !is_optimized(r));
+    sort_rows(&mut rows);
+    rows
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -361,11 +381,7 @@ pub struct AnalyseJob {
 pub fn analyse(job: AnalyseJob, stop: Arc<AtomicBool>, tx: Sender<Msg>) {
     let csv = job.dir.join(CSV_NAME);
     let mut db: HashMap<PathBuf, Row> = read_csv(&csv).into_iter().map(|r| (r.path.clone(), r)).collect();
-    let snapshot = |db: &HashMap<PathBuf, Row>| {
-        let mut v: Vec<Row> = db.values().cloned().collect();
-        sort_rows(&mut v);
-        v
-    };
+    let snapshot = |db: &HashMap<PathBuf, Row>| visible(db.values().cloned().collect());
     let mut tables = Vec::new();
     collect_tables(&job.dir, job.recurse, job.include_optimized, &mut tables);
     tables.sort();
@@ -375,18 +391,20 @@ pub fn analyse(job: AnalyseJob, stop: Arc<AtomicBool>, tx: Sender<Msg>) {
         return;
     }
     let key = options_key(&job.extra);
-    let todo: Vec<&PathBuf> = tables.iter().filter(|t| db.get(*t).is_none_or(|e| e.options != key || file_stamp(t).is_some_and(|s| s != e.stamp))).collect();
+    let optimized = tables.iter().filter(|t| db.get(*t).is_some_and(is_optimized)).count();
+    let todo: Vec<&PathBuf> = tables.iter().filter(|t| db.get(*t).is_none_or(|e| !is_optimized(e) && (e.options != key || file_stamp(t).is_some_and(|s| s != e.stamp)))).collect();
     let new = todo.iter().filter(|t| !db.contains_key(**t)).count();
     let _ = tx.send(Msg::Rows(snapshot(&db)));
     let found = format!(
-        "{} {}: {new} {}, {} {}, {} {}",
+        "{} {}: {new} {}, {} {}, {} {}, {optimized} {}",
         tables.len(),
         tr(job.lang, "tables found", "Tische gefunden", "tables trouvées"),
         tr(job.lang, "new", "neu", "nouvelles"),
         todo.len() - new,
         tr(job.lang, "changed", "geändert", "modifiées"),
-        tables.len() - todo.len(),
+        tables.len() - todo.len() - optimized,
         tr(job.lang, "already analysed", "bereits analysiert", "déjà analysées"),
+        tr(job.lang, "already optimized", "bereits optimiert", "déjà optimisées"),
     );
     let _ = tx.send(Msg::Status(found));
     let mut args = vec!["-a".to_string(), "--no-color".to_string()];
@@ -419,7 +437,7 @@ pub fn analyse(job: AnalyseJob, stop: Arc<AtomicBool>, tx: Sender<Msg>) {
         let vbs = db.get(*table).filter(|_| !table.with_extension("vbs").exists()).map(|r| r.vbs.clone()).unwrap_or_default();
         db.insert(
             (*table).clone(),
-            Row { name, stamp, old: Some(old), new, saved, status, analysed: Local::now().format(TIME_FORMAT).to_string(), nvoffset, vbs, options: key.clone(), assets: parse_assets(&out).filter(|_| ok), backglass: backglass.filter(|_| ok).map(|(o, n)| (o - n).max(0.0)), backglass_old: backglass.filter(|_| ok).map(|b| b.0), path: (*table).clone() },
+            Row { name, stamp, old: Some(old), new, saved, status, analysed: Local::now().format(TIME_FORMAT).to_string(), nvoffset, vbs, options: key.clone(), assets: parse_assets(&out).filter(|_| ok), backglass: backglass.filter(|_| ok).map(|(o, n)| (o - n).max(0.0)), backglass_old: backglass.filter(|_| ok).map(|b| b.0), optimized: None, path: (*table).clone() },
         );
         let rows: Vec<Row> = db.values().cloned().collect();
         if let Err(e) = write_csv(&csv, &rows, job.comma) {
@@ -441,6 +459,7 @@ pub struct OptimizeJob {
     pub threshold_mb: f64,
     pub backup: bool,
     pub extra: Vec<String>,
+    pub comma: bool,
     pub lang: Lang,
 }
 
@@ -462,6 +481,7 @@ pub fn optimize(job: OptimizeJob, stop: Arc<AtomicBool>, tx: Sender<Msg>) {
     let dir = job.dir.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase();
     let rows: Vec<Row> = read_csv(&csv)
         .into_iter()
+        .filter(|r| !is_optimized(r))
         .filter(|r| {
             let parent = r.path.parent().map(|p| p.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase()).unwrap_or_default();
             parent == dir || (job.recurse && (parent.starts_with(&format!("{dir}\\")) || parent.starts_with(&format!("{dir}/"))))
@@ -572,6 +592,17 @@ pub fn optimize(job: OptimizeJob, stop: Arc<AtomicBool>, tx: Sender<Msg>) {
             view[i].after = Some(after);
             view[i].status = tr(l, "optimized", "optimiert", "optimisée").into();
             view[i].ok = true;
+            // Noted in analyze.csv, so that the next analysis leaves the table out
+            let mut all = read_csv(&csv);
+            if let Some(row) = all.iter_mut().find(|x| x.path == r.path) {
+                row.optimized = file_stamp(&target);
+                match write_csv(&csv, &all, job.comma) {
+                    Ok(()) => {
+                        let _ = tx.send(Msg::Rows(visible(all)));
+                    }
+                    Err(e) => view[i].status = format!("{} ({}: {e})", view[i].status, csv.display()),
+                }
+            }
         } else {
             view[i].status = format!("{}: {}", tr(l, "error", "Fehler", "erreur"), last_line(&out));
             if created_by_us && !job.backup {
@@ -673,8 +704,13 @@ pub fn fix_scripts(job: ScriptJob, stop: Arc<AtomicBool>, tx: Sender<Msg>) {
             assets: None,
             backglass: None,
             backglass_old: None,
+            optimized: None,
             path: table.clone(),
         });
+        // Only the script changed: an optimized table stays optimized
+        if row.optimized == old_stamp && row.optimized.is_some() {
+            row.optimized = new_stamp;
+        }
         // Only the script changed: an analysis that was up to date still is
         if Some(row.stamp) == old_stamp {
             if let Some(s) = new_stamp {
@@ -691,9 +727,7 @@ pub fn fix_scripts(job: ScriptJob, stop: Arc<AtomicBool>, tx: Sender<Msg>) {
             let _ = tx.send(Msg::Finished);
             return;
         }
-        let mut view = rows;
-        sort_rows(&mut view);
-        let _ = tx.send(Msg::Rows(view));
+        let _ = tx.send(Msg::Rows(visible(rows)));
     }
     let summary = match job.fix {
         ScriptFix::NvOffset => format!(
@@ -719,7 +753,7 @@ mod sum_tests {
     use super::*;
 
     fn row(old: f64, saved: f64, backglass: Option<f64>, backglass_old: Option<f64>) -> Row {
-        Row { name: String::new(), stamp: NaiveDateTime::default(), old: Some(old), new: None, saved: Some(saved), status: "OK".into(), analysed: String::new(), nvoffset: String::new(), vbs: String::new(), options: String::new(), assets: None, backglass, backglass_old, path: PathBuf::new() }
+        Row { name: String::new(), stamp: NaiveDateTime::default(), old: Some(old), new: None, saved: Some(saved), status: "OK".into(), analysed: String::new(), nvoffset: String::new(), vbs: String::new(), options: String::new(), assets: None, backglass, backglass_old, optimized: None, path: PathBuf::new() }
     }
 
     #[test]
@@ -733,5 +767,37 @@ mod sum_tests {
         ]);
         assert_eq!((s.tables, s.table_size, s.table_saved), (3, 140.0, 14.0));
         assert_eq!(s.backglass, Some((1, 30.0, 5.0)));
+    }
+}
+
+#[cfg(test)]
+mod optimized_tests {
+    use super::*;
+
+    #[test]
+    fn optimized_tables_leave_the_list_until_they_change() {
+        let dir = std::env::temp_dir().join(format!("vpx_optimized_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let table = dir.join("T.vpx");
+        std::fs::write(&table, b"x").unwrap();
+        let now = file_stamp(&table).unwrap();
+        let earlier = NaiveDateTime::default();
+        let csv = dir.join(CSV_NAME);
+        let listed = |stamp, optimized| {
+            let row = Row { name: "T".into(), stamp, old: Some(MB), new: None, saved: Some(0.0), status: "OK".into(), analysed: String::new(), nvoffset: String::new(), vbs: String::new(), options: String::new(), assets: None, backglass: None, backglass_old: None, optimized, path: table.clone() };
+            write_csv(&csv, &[row], true).unwrap();
+            visible(read_csv(&csv)).len()
+        };
+        // Not optimized; written under the table's name
+        assert_eq!(listed(now, None), 1);
+        assert_eq!(listed(earlier, Some(now)), 0);
+        // Original with '(optimized).vpx' beside it, and after that file is gone
+        std::fs::write(dir.join("T (optimized).vpx"), b"x").unwrap();
+        assert_eq!(listed(now, Some(earlier)), 0);
+        std::fs::remove_file(dir.join("T (optimized).vpx")).unwrap();
+        assert_eq!(listed(now, Some(earlier)), 1);
+        // A new version of the table
+        assert_eq!(listed(earlier, Some(earlier)), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

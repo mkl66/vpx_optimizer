@@ -531,18 +531,6 @@ pub fn stacked_chip(ui: &mut egui::Ui, caption: &str, labels: Option<[&str; 2]>,
     }
 }
 
-/// A bar showing 'fraction' (0..1) with the text next to it
-pub fn percent_bar(ui: &mut egui::Ui, fraction: f32, text: &str, color: Color32) {
-    ui.horizontal(|ui| {
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(70.0, 10.0), egui::Sense::hover());
-        ui.painter().rect_filled(rect, 5.0, pal().field);
-        let mut filled = rect;
-        filled.set_width(rect.width() * fraction.clamp(0.0, 1.0));
-        ui.painter().rect_filled(filled, 5.0, color);
-        ui.label(RichText::new(text).color(color));
-    });
-}
-
 /// The color of a saving: the more the brighter
 pub fn saving_color(bytes: f64) -> Color32 {
     const MB: f64 = 1024.0 * 1024.0;

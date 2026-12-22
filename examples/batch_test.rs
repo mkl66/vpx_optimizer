@@ -30,8 +30,9 @@ fn main() {
     }
     }
     let (tx, rx) = channel();
-    let job = batch::OptimizeJob { exe, dir, recurse: false, threshold_mb: threshold, backup: false, extra: vec![], lang: batch::Lang::German };
-    batch::optimize(job, stop, tx);
+    let backup = std::env::args().nth(3).is_some_and(|a| a == "backup");
+    let job = batch::OptimizeJob { exe: exe.clone(), dir: dir.clone(), recurse: false, threshold_mb: threshold, backup, extra: vec!["--directb2s".into()], comma: true, lang: batch::Lang::German };
+    batch::optimize(job, stop.clone(), tx);
     let mut last = Vec::new();
     for m in rx.try_iter() {
         match m {
@@ -41,4 +42,17 @@ fn main() {
         }
     }
     for r in last { println!("opt {} exp {:.1} before {:?} after {:?} {}", r.name, r.expected / 1048576.0, r.before, r.after, r.status); }
+    // A second analysis leaves the optimized tables out
+    let (tx, rx) = channel();
+    let job = batch::AnalyseJob { exe, dir, recurse: false, include_optimized: false, extra: vec!["--directb2s".into()], comma: true, lang: batch::Lang::German };
+    batch::analyse(job, stop, tx);
+    let mut rows = Vec::new();
+    for m in rx.try_iter() {
+        match m {
+            batch::Msg::Status(s) => println!("again: {s}"),
+            batch::Msg::Rows(r) => rows = r,
+            _ => {}
+        }
+    }
+    println!("again rows: {:?}", rows.iter().map(|r| &r.name).collect::<Vec<_>>());
 }

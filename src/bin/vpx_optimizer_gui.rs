@@ -10,9 +10,12 @@
 mod batch;
 #[path = "../gui/metal.rs"]
 mod metal;
+#[path = "../gui/table.rs"]
+mod table;
 #[path = "../gui/theme.rs"]
 mod theme;
 
+use table::Cell;
 use batch::{AnalyseJob, Lang, Msg, OptRow, OptimizeJob, Row, ScriptFix, ScriptJob, tr};
 use eframe::egui;
 use eframe::egui::RichText;
@@ -355,6 +358,7 @@ impl App {
             threshold_mb: threshold,
             backup: self.o_backup,
             extra: self.write_args(),
+            comma: self.comma(),
             lang: self.lang,
         };
         self.opt_rows.clear();
@@ -584,48 +588,50 @@ impl App {
                 }
             });
         }
-        let headers = [self.t("Table", "Tisch", "Table"), self.t("Date", "Datum", "Date"), self.t("Size", "Größe", "Taille"), self.t("New size", "Neue Größe", "Nouvelle taille"), self.t("Saved", "Eingespart", "Économie"), "%", "Assets", "Backglass", "Status", "NVOffset", "VBS"];
-        egui::ScrollArea::both().id_salt("rows").auto_shrink([false, false]).show(ui, |ui| {
-            egui::Grid::new("rows_grid").striped(true).num_columns(11).spacing([16.0, 5.0]).show(ui, |ui| {
-                let hints = [
-                    ("Assets", self.t("Size of the unused and duplicate sounds and images (part of the saving)", "Größe der unbenutzten und doppelten Sounds und Bilder (Teil der Ersparnis)", "Taille des sons et images inutilisés et en double (inclus dans l'économie)")),
-                    ("Backglass", self.t("Saved by compressing the .directb2s (part of the saving)", "Durch Komprimieren der .directb2s eingespart (Teil der Ersparnis)", "Économie sur le .directb2s compressé (inclus dans l'économie)")),
-                ];
-                for h in headers {
-                    let label = ui.label(RichText::new(h).strong().color(theme::teal()));
-                    if let Some((_, hint)) = hints.iter().find(|(name, _)| *name == h) {
-                        label.on_hover_text(*hint);
+        let assets_hint = self.t("Size of the unused and duplicate sounds and images (part of the saving)", "Größe der unbenutzten und doppelten Sounds und Bilder (Teil der Ersparnis)", "Taille des sons et images inutilisés et en double (inclus dans l'économie)");
+        let backglass_hint = self.t("Saved by compressing the .directb2s (part of the saving)", "Durch Komprimieren der .directb2s eingespart (Teil der Ersparnis)", "Économie sur le .directb2s compressé (inclus dans l'économie)");
+        let headers = [
+            (self.t("Table", "Tisch", "Table"), ""),
+            (self.t("Date", "Datum", "Date"), ""),
+            (self.t("Size", "Größe", "Taille"), ""),
+            (self.t("New size", "Neue Größe", "Nouvelle taille"), ""),
+            (self.t("Saved", "Eingespart", "Économie"), ""),
+            ("%", ""),
+            ("Assets", assets_hint),
+            ("Backglass", backglass_hint),
+            ("Status", ""),
+            ("NVOffset", ""),
+            ("VBS", ""),
+        ];
+        let mark = |text: &str| Cell::left(text, if text.starts_with("Fehler") { theme::red() } else { theme::green() });
+        let rows: Vec<Vec<Cell>> = self
+            .rows
+            .iter()
+            .map(|r| {
+                let color = theme::saving_color(r.saved.unwrap_or(0.0));
+                let percent = match (r.saved, r.old) {
+                    (Some(s), Some(o)) if o > 0.0 => {
+                        let pct = format!("{:.1} %", 100.0 * s / o);
+                        Cell::bar((s / o) as f32, if self.comma() { pct.replace('.', ",") } else { pct }, color)
                     }
-                }
-                ui.end_row();
-                for r in &self.rows {
-                    let color = theme::saving_color(r.saved.unwrap_or(0.0));
-                    ui.label(RichText::new(&r.name).color(theme::strong()));
-                    ui.label(RichText::new(r.stamp.format("%d.%m.%Y %H:%M").to_string()).color(theme::gray()));
-                    right(ui, RichText::new(self.size(r.old)).color(theme::cyan()));
-                    right(ui, RichText::new(self.size(r.new)).color(theme::pink()));
-                    right(ui, RichText::new(self.size(r.saved)).strong().color(color));
-                    match (r.saved, r.old) {
-                        (Some(s), Some(o)) if o > 0.0 => {
-                            let pct = format!("{:.1} %", 100.0 * s / o);
-                            theme::percent_bar(ui, (s / o) as f32, &if self.comma() { pct.replace('.', ",") } else { pct }, color);
-                        }
-                        _ => {
-                            ui.label("-");
-                        }
-                    }
-                    right(ui, RichText::new(self.size(r.assets)).color(theme::saving_color(r.assets.unwrap_or(0.0))));
-                    right(ui, RichText::new(self.size(r.backglass)).color(theme::saving_color(r.backglass.unwrap_or(0.0))));
-                    let status = if r.status == "OK" { theme::green() } else { theme::red() };
-                    ui.label(RichText::new(&r.status).color(status));
-                    let mark = if r.nvoffset.starts_with("Fehler") { theme::red() } else { theme::green() };
-                    ui.label(RichText::new(&r.nvoffset).color(mark));
-                    let mark = if r.vbs.starts_with("Fehler") { theme::red() } else { theme::green() };
-                    ui.label(RichText::new(&r.vbs).color(mark));
-                    ui.end_row();
-                }
-            });
-        });
+                    _ => Cell::left("-", theme::gray()),
+                };
+                vec![
+                    Cell::left(&r.name, theme::strong()),
+                    Cell::left(r.stamp.format("%d.%m.%Y %H:%M").to_string(), theme::gray()),
+                    Cell::right(self.size(r.old), theme::cyan()),
+                    Cell::right(self.size(r.new), theme::pink()),
+                    Cell::right(self.size(r.saved), color),
+                    percent,
+                    Cell::right(self.size(r.assets), theme::saving_color(r.assets.unwrap_or(0.0))),
+                    Cell::right(self.size(r.backglass), theme::saving_color(r.backglass.unwrap_or(0.0))),
+                    Cell::left(&r.status, if r.status == "OK" { theme::green() } else { theme::red() }),
+                    mark(&r.nvoffset),
+                    mark(&r.vbs),
+                ]
+            })
+            .collect();
+        table::show(ui, "rows", &headers, theme::teal(), &rows);
     }
 
     fn optimize_tab(&mut self, ui: &mut egui::Ui) {
@@ -674,32 +680,31 @@ impl App {
                 theme::chip(ui, self.t("Saved", "Eingespart", "Économie"), &self.size(Some(saved)), theme::green());
             });
         }
-        let headers = [self.t("Table", "Tisch", "Table"), self.t("Expected", "Erwartet", "Attendu"), self.t("Before", "Vorher", "Avant"), self.t("After", "Nachher", "Après"), self.t("Saved", "Eingespart", "Économie"), "Status"];
-        egui::ScrollArea::both().id_salt("opt_rows").auto_shrink([false, false]).show(ui, |ui| {
-            egui::Grid::new("opt_grid").striped(true).num_columns(6).spacing([16.0, 5.0]).show(ui, |ui| {
-                for h in headers {
-                    ui.label(RichText::new(h).strong().color(theme::teal()));
-                }
-                ui.end_row();
-                for r in &self.opt_rows {
-                    ui.label(RichText::new(&r.name).color(theme::strong()));
-                    right(ui, RichText::new(self.size(Some(r.expected))).color(theme::cyan()));
-                    right(ui, RichText::new(self.size(r.before)).color(theme::gray()));
-                    right(ui, RichText::new(self.size(r.after)).color(theme::pink()));
-                    let saved = r.before.zip(r.after).map(|(b, a)| b - a);
-                    right(ui, RichText::new(self.size(saved)).strong().color(theme::saving_color(saved.unwrap_or(0.0))));
-                    let color = if r.ok {
-                        theme::green()
-                    } else if r.status.starts_with(self.t("error", "Fehler", "erreur")) {
-                        theme::red()
-                    } else {
-                        theme::yellow()
-                    };
-                    ui.label(RichText::new(&r.status).color(color));
-                    ui.end_row();
-                }
-            });
-        });
+        let headers = [self.t("Table", "Tisch", "Table"), self.t("Expected", "Erwartet", "Attendu"), self.t("Before", "Vorher", "Avant"), self.t("After", "Nachher", "Après"), self.t("Saved", "Eingespart", "Économie"), "Status"].map(|h| (h, ""));
+        let error = self.t("error", "Fehler", "erreur");
+        let rows: Vec<Vec<Cell>> = self
+            .opt_rows
+            .iter()
+            .map(|r| {
+                let saved = r.before.zip(r.after).map(|(b, a)| b - a);
+                let color = if r.ok {
+                    theme::green()
+                } else if r.status.starts_with(error) {
+                    theme::red()
+                } else {
+                    theme::yellow()
+                };
+                vec![
+                    Cell::left(&r.name, theme::strong()),
+                    Cell::right(self.size(Some(r.expected)), theme::cyan()),
+                    Cell::right(self.size(r.before), theme::gray()),
+                    Cell::right(self.size(r.after), theme::pink()),
+                    Cell::right(self.size(saved), theme::saving_color(saved.unwrap_or(0.0))),
+                    Cell::left(&r.status, color),
+                ]
+            })
+            .collect();
+        table::show(ui, "opt_rows", &headers, theme::teal(), &rows);
     }
 
     fn tab_text(&self, tab: Tab) -> &'static str {
@@ -709,10 +714,6 @@ impl App {
             Tab::Tables => self.t("Single tables", "Einzelne Tische", "Tables seules"),
         }
     }
-}
-
-fn right(ui: &mut egui::Ui, text: RichText) {
-    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(text));
 }
 
 /// Color of a line of the optimizer's output (which is run without colors)
@@ -834,8 +835,7 @@ impl eframe::App for App {
         }
         // Show the results already stored in the folder
         if !self.running && self.rows_for != self.path {
-            self.rows = batch::read_csv(&Path::new(self.path.trim()).join(batch::CSV_NAME));
-            batch::sort_rows(&mut self.rows);
+            self.rows = batch::visible(batch::read_csv(&Path::new(self.path.trim()).join(batch::CSV_NAME)));
             self.opt_rows.clear();
             self.status.clear();
             self.rows_for = self.path.clone();
