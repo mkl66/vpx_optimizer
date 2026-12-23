@@ -54,6 +54,8 @@ pub struct Row {
     pub backglass_old: Option<f64>,
     /// Set by an optimization run: time stamp of the table it wrote (see is_optimized)
     pub optimized: Option<NaiveDateTime>,
+    /// The optimization would change the script; None when this was not looked at
+    pub script: Option<bool>,
     pub path: PathBuf,
 }
 
@@ -164,6 +166,7 @@ pub fn read_csv(path: &Path) -> Vec<Row> {
     let backglass = col("Backglass (MB)");
     let backglass_old = col("Backglass alt (MB)");
     let optimized = col("Optimiert");
+    let script = col("Script");
     rows[1..]
         .iter()
         .filter(|r| r.len() > file && !r[file].is_empty())
@@ -183,6 +186,11 @@ pub fn read_csv(path: &Path) -> Vec<Row> {
                 backglass: backglass.and_then(|a| r.get(a)).and_then(|v| mb_field(v)),
                 backglass_old: backglass_old.and_then(|a| r.get(a)).and_then(|v| mb_field(v)),
                 optimized: optimized.and_then(|a| r.get(a)).and_then(|v| NaiveDateTime::parse_from_str(v, TIME_FORMAT).ok()),
+                script: script.and_then(|a| r.get(a)).and_then(|v| match v.as_str() {
+                    "1" => Some(true),
+                    "0" => Some(false),
+                    _ => None,
+                }),
                 path: PathBuf::from(&r[file]),
             })
         })
@@ -202,7 +210,7 @@ pub fn write_csv(path: &Path, rows: &[Row], comma: bool) -> std::io::Result<()> 
     let mut sorted: Vec<&Row> = rows.iter().collect();
     sorted.sort_by_key(|r| r.name.to_lowercase());
     let mut out = String::from("\u{feff}");
-    out.push_str(&["Tisch", "Zeitstempel", "Größe alt (MB)", "Größe neu (MB)", "Eingespart (MB)", "Prozent", "Status", "Analysiert am", "NVOffset", "Pfad", "Optionen", "Assets (MB)", "Backglass (MB)", "VBS", "Backglass alt (MB)", "Optimiert"].map(q).join(";"));
+    out.push_str(&["Tisch", "Zeitstempel", "Größe alt (MB)", "Größe neu (MB)", "Eingespart (MB)", "Prozent", "Status", "Analysiert am", "NVOffset", "Pfad", "Optionen", "Assets (MB)", "Backglass (MB)", "VBS", "Backglass alt (MB)", "Optimiert", "Script"].map(q).join(";"));
     out.push_str("\r\n");
     for r in sorted {
         let opt = |v: Option<f64>| v.map(num).unwrap_or_default();
@@ -227,6 +235,7 @@ pub fn write_csv(path: &Path, rows: &[Row], comma: bool) -> std::io::Result<()> 
             r.vbs.clone(),
             r.backglass_old.map(fine).unwrap_or_default(),
             r.optimized.map(|s| s.format(TIME_FORMAT).to_string()).unwrap_or_default(),
+            r.script.map(|b| if b { "1" } else { "0" }.to_string()).unwrap_or_default(),
         ];
         out.push_str(&fields.iter().map(|f| q(f)).collect::<Vec<_>>().join(";"));
         out.push_str("\r\n");
@@ -321,10 +330,13 @@ fn last_line(text: &str) -> String {
     text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string()
 }
 
+/// Raise this when the analysis of an unchanged table gives other results: every table is then
+/// analysed again. (Not the program version, so that a new release alone does not cost a full run)
+const ANALYSIS_REVISION: &str = "1.7.3 r3";
+
 /// What the results of an analysis depend on besides the table
 fn options_key(extra: &[String]) -> String {
-    // 'r3': the results also hold the size of the backglass
-    format!("{} r3 {}", env!("CARGO_PKG_VERSION"), extra.join(" ")).trim().to_string()
+    format!("{ANALYSIS_REVISION} {}", extra.join(" ")).trim().to_string()
 }
 
 fn bytes_of(number: &str, unit: &str) -> Option<f64> {
@@ -367,6 +379,57 @@ pub fn visible(mut rows: Vec<Row>) -> Vec<Row> {
 
 // ---------------------------------------------------------------------------------------------
 // Analysis (VPX-Ersparnis.ps1)
+
+enum Analysed {
+    Row(Box<Row>),
+    /// The file disappeared meanwhile
+    Gone,
+    Cancelled,
+}
+
+/// Runs the analysis of one table; 'before' is its row in analyze.csv
+fn analyse_table(exe: &Path, args: &[String], key: &str, table: &Path, before: Option<&Row>, stop: &AtomicBool, tx: &Sender<Msg>) -> Analysed {
+    let name = table.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let (ok, out, cancelled) = run(exe, args, table, stop, tx);
+    if cancelled {
+        return Analysed::Cancelled;
+    }
+    // With '--directb2s' the sizes are those of table and backglass together
+    let backglass = parse_sizes(&out, "directb2s");
+    let old = std::fs::metadata(table).map(|m| m.len() as f64).unwrap_or(0.0) + backglass.map_or(0.0, |b| b.0);
+    let (new, saved, status) = match parse_sizes(&out, "VPX file").filter(|_| ok) {
+        Some((o, n)) => {
+            let saved = (o - n).max(0.0) + backglass.map_or(0.0, |(o, n)| (o - n).max(0.0));
+            (Some(old - saved), Some(saved), "OK".to_string())
+        }
+        None => (None, None, format!("Fehler: {}", last_line(&out))),
+    };
+    let Some(stamp) = file_stamp(table) else { return Analysed::Gone };
+    // Keep the mark, unless a new version of the table calls NVOffset again
+    let nvoffset = before.filter(|_| !out.contains("Script calls 'NVOffset'")).map(|r| r.nvoffset.clone()).unwrap_or_default();
+    // Keep the mark, unless there is a new '.vbs' file next to the table
+    let vbs = before.filter(|_| !table.with_extension("vbs").exists()).map(|r| r.vbs.clone()).unwrap_or_default();
+    // Without the table fixes the output does not tell about the script
+    let script = (ok && !args.iter().any(|a| a == "--no-table-fixes")).then(|| out.lines().any(|l| l.starts_with("Script optimizations (")));
+    Analysed::Row(Box::new(Row {
+        name,
+        stamp,
+        old: Some(old),
+        new,
+        saved,
+        status,
+        analysed: Local::now().format(TIME_FORMAT).to_string(),
+        nvoffset,
+        vbs,
+        options: key.to_string(),
+        assets: parse_assets(&out).filter(|_| ok),
+        backglass: backglass.filter(|_| ok).map(|(o, n)| (o - n).max(0.0)),
+        backglass_old: backglass.filter(|_| ok).map(|b| b.0),
+        optimized: None,
+        script,
+        path: table.to_path_buf(),
+    }))
+}
 
 pub struct AnalyseJob {
     pub exe: PathBuf,
@@ -416,29 +479,11 @@ pub fn analyse(job: AnalyseJob, stop: Arc<AtomicBool>, tx: Sender<Msg>) {
         let name = table.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         let _ = tx.send(Msg::Table(i + 1, todo.len()));
         let _ = tx.send(Msg::Status(name.clone()));
-        let (ok, out, cancelled) = run(&job.exe, &args, table, &stop, &tx);
-        if cancelled {
-            break;
-        }
-        // With '--directb2s' the sizes are those of table and backglass together
-        let backglass = parse_sizes(&out, "directb2s");
-        let old = std::fs::metadata(table).map(|m| m.len() as f64).unwrap_or(0.0) + backglass.map_or(0.0, |b| b.0);
-        let (new, saved, status) = match parse_sizes(&out, "VPX file").filter(|_| ok) {
-            Some((o, n)) => {
-                let saved = (o - n).max(0.0) + backglass.map_or(0.0, |(o, n)| (o - n).max(0.0));
-                (Some(old - saved), Some(saved), "OK".to_string())
-            }
-            None => (None, None, format!("Fehler: {}", last_line(&out))),
+        match analyse_table(&job.exe, &args, &key, table, db.get(*table), &stop, &tx) {
+            Analysed::Cancelled => break,
+            Analysed::Gone => continue,
+            Analysed::Row(row) => db.insert((*table).clone(), *row),
         };
-        let Some(stamp) = file_stamp(table) else { continue };
-        // Keep the mark, unless a new version of the table calls NVOffset again
-        let nvoffset = db.get(*table).filter(|_| !out.contains("Script calls 'NVOffset'")).map(|r| r.nvoffset.clone()).unwrap_or_default();
-        // Keep the mark, unless there is a new '.vbs' file next to the table
-        let vbs = db.get(*table).filter(|_| !table.with_extension("vbs").exists()).map(|r| r.vbs.clone()).unwrap_or_default();
-        db.insert(
-            (*table).clone(),
-            Row { name, stamp, old: Some(old), new, saved, status, analysed: Local::now().format(TIME_FORMAT).to_string(), nvoffset, vbs, options: key.clone(), assets: parse_assets(&out).filter(|_| ok), backglass: backglass.filter(|_| ok).map(|(o, n)| (o - n).max(0.0)), backglass_old: backglass.filter(|_| ok).map(|b| b.0), optimized: None, path: (*table).clone() },
-        );
         let rows: Vec<Row> = db.values().cloned().collect();
         if let Err(e) = write_csv(&csv, &rows, job.comma) {
             let _ = tx.send(Msg::Status(format!("{}: {e}", csv.display())));
@@ -458,6 +503,8 @@ pub struct OptimizeJob {
     pub recurse: bool,
     pub threshold_mb: f64,
     pub backup: bool,
+    /// Also optimize the script of the tables that are not above the threshold
+    pub scripts: bool,
     pub extra: Vec<String>,
     pub comma: bool,
     pub lang: Lang,
@@ -475,37 +522,59 @@ pub fn optimize(job: OptimizeJob, stop: Arc<AtomicBool>, tx: Sender<Msg>) {
         let _ = tx.send(Msg::Finished);
     };
     let csv = job.dir.join(CSV_NAME);
-    if !csv.exists() {
-        return finish(tr(l, "analyze.csv not found in this folder: run the analysis first.", "analyze.csv nicht in diesem Verzeichnis gefunden: zuerst die Analyse ausführen.", "analyze.csv introuvable dans ce dossier : lancer d'abord l'analyse."));
+    let mut db: HashMap<PathBuf, Row> = read_csv(&csv).into_iter().map(|r| (r.path.clone(), r)).collect();
+    let mut tables = Vec::new();
+    collect_tables(&job.dir, job.recurse, false, &mut tables);
+    tables.sort();
+    if tables.is_empty() {
+        return finish(tr(l, "No VPX tables found in this folder.", "Keine VPX-Tische in diesem Verzeichnis gefunden.", "Aucune table VPX dans ce dossier."));
     }
-    let dir = job.dir.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase();
-    let rows: Vec<Row> = read_csv(&csv)
-        .into_iter()
-        .filter(|r| !is_optimized(r))
-        .filter(|r| {
-            let parent = r.path.parent().map(|p| p.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase()).unwrap_or_default();
-            parent == dir || (job.recurse && (parent.starts_with(&format!("{dir}\\")) || parent.starts_with(&format!("{dir}/"))))
-        })
-        .collect();
-    let mut candidates: Vec<(Row, f64)> = Vec::new();
-    let mut results: Vec<OptRow> = Vec::new();
     let key = options_key(&job.extra);
-    let (mut below, mut outdated) = (0, 0);
-    for r in rows {
-        let saved = r.saved.unwrap_or(0.0);
-        // Its saving was computed with other options or by another version
-        if r.path.exists() && r.options != key {
-            outdated += 1;
-            continue;
+    // The script option needs to know what the analysis found in the script
+    let scripts = job.scripts && !job.extra.iter().any(|a| a == "--no-table-fixes");
+
+    // First bring analyze.csv up to date: only new and changed tables are analysed
+    let todo: Vec<&PathBuf> = tables
+        .iter()
+        .filter(|t| db.get(*t).is_none_or(|e| !is_optimized(e) && (e.options != key || file_stamp(t).is_some_and(|s| s != e.stamp) || (scripts && e.status == "OK" && e.script.is_none()))))
+        .collect();
+    let mut args = vec!["-a".to_string(), "--no-color".to_string()];
+    args.extend(job.extra.iter().cloned());
+    for (i, table) in todo.iter().enumerate() {
+        if stop.load(Ordering::Relaxed) {
+            return finish(tr(l, "cancelled", "abgebrochen", "annulé"));
         }
-        if r.status != "OK" || r.saved.is_none() || saved <= job.threshold_mb * MB {
+        let name = table.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let _ = tx.send(Msg::Table(i + 1, todo.len()));
+        let _ = tx.send(Msg::Status(format!("{}: {name}", tr(l, "analysing", "analysiere", "analyse"))));
+        match analyse_table(&job.exe, &args, &key, table, db.get(*table), &stop, &tx) {
+            Analysed::Cancelled => return finish(tr(l, "cancelled", "abgebrochen", "annulé")),
+            Analysed::Gone => continue,
+            Analysed::Row(row) => db.insert((*table).clone(), *row),
+        };
+        let rows: Vec<Row> = db.values().cloned().collect();
+        if let Err(e) = write_csv(&csv, &rows, job.comma) {
+            return finish(&format!("{}: {e}", csv.display()));
+        }
+        let _ = tx.send(Msg::Rows(visible(rows)));
+    }
+
+    // (row, expected saving, script only)
+    let mut candidates: Vec<(Row, f64, bool)> = Vec::new();
+    let mut results: Vec<OptRow> = Vec::new();
+    let mut below = 0;
+    for r in tables.iter().filter_map(|t| db.get(t)).filter(|r| !is_optimized(r)) {
+        let saved = r.saved.unwrap_or(0.0);
+        let full = r.status == "OK" && r.saved.is_some() && saved > job.threshold_mb * MB;
+        // Without backup the original stays: its '(optimized).vpx' shows that this is done
+        let script_only = !full && scripts && r.status == "OK" && r.script == Some(true) && (job.backup || !sibling(&r.path, " (optimized).vpx").exists());
+        if !full && !script_only {
             below += 1;
             continue;
         }
-        let reason = if !r.path.exists() {
-            Some(tr(l, "file no longer exists", "Datei nicht mehr vorhanden", "le fichier n'existe plus"))
-        } else if file_stamp(&r.path) != Some(r.stamp) {
-            Some(tr(l, "file changed since the analysis (analyse again)", "Datei seit der Analyse geändert (Analyse erneut ausführen)", "fichier modifié depuis l'analyse (relancer l'analyse)"))
+        let expected = if full { saved } else { 0.0 };
+        let reason = if file_stamp(&r.path) != Some(r.stamp) {
+            Some(tr(l, "file changed during the run", "Datei während des Laufs geändert", "fichier modifié pendant le traitement"))
         } else if sibling(&r.path, " (optimized).vpx").exists() {
             Some(tr(l, "'(optimized).vpx' already exists (delete it first)", "'(optimized).vpx' existiert bereits (zuerst löschen)", "'(optimized).vpx' existe déjà (la supprimer d'abord)"))
         } else if job.backup && sibling(&r.path, " (old).vpx").exists() {
@@ -514,15 +583,15 @@ pub fn optimize(job: OptimizeJob, stop: Arc<AtomicBool>, tx: Sender<Msg>) {
             None
         };
         match reason {
-            Some(why) => results.push(OptRow { name: r.name.clone(), expected: saved, before: None, after: None, status: format!("{}: {why}", tr(l, "skipped", "übersprungen", "ignorée")), ok: false }),
-            None => candidates.push((r, saved)),
+            Some(why) => results.push(OptRow { name: r.name.clone(), expected, before: None, after: None, status: format!("{}: {why}", tr(l, "skipped", "übersprungen", "ignorée")), ok: false }),
+            None => candidates.push((r.clone(), expected, script_only)),
         }
     }
     candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
     let waiting = tr(l, "waiting", "wartet", "en attente");
     let mut view: Vec<OptRow> = candidates
         .iter()
-        .map(|(r, s)| OptRow { name: r.name.clone(), expected: *s, before: None, after: None, status: waiting.into(), ok: false })
+        .map(|(r, s, _)| OptRow { name: r.name.clone(), expected: *s, before: None, after: None, status: waiting.into(), ok: false })
         .collect();
     let skipped = results;
     let publish = |view: &Vec<OptRow>| {
@@ -531,12 +600,6 @@ pub fn optimize(job: OptimizeJob, stop: Arc<AtomicBool>, tx: Sender<Msg>) {
         let _ = tx.send(Msg::OptRows(all));
     };
     publish(&view);
-    if outdated > 0 {
-        return finish(&format!(
-            "{outdated} {}",
-            tr(l, "tables were analysed with other options or an older version: run the analysis again first.", "Tische wurden mit anderen Optionen oder einer älteren Version analysiert: zuerst die Analyse erneut ausführen.", "tables ont été analysées avec d'autres options ou une ancienne version : relancer d'abord l'analyse.")
-        ));
-    }
     let summary = format!("{below} {}", tr(l, "tables not above the threshold", "Tische nicht über der Schwelle", "tables pas au-dessus du seuil"));
     if candidates.is_empty() {
         return finish(&format!("{} ({summary})", tr(l, "No table saves more than the threshold.", "Kein Tisch spart mehr als die Schwelle.", "Aucune table n'économise plus que le seuil.")));
@@ -546,7 +609,8 @@ pub fn optimize(job: OptimizeJob, stop: Arc<AtomicBool>, tx: Sender<Msg>) {
     if job.backup {
         args.push("-b".into());
     }
-    for (i, (r, _)) in candidates.iter().enumerate() {
+    for (i, (r, _, script_only)) in candidates.iter().enumerate() {
+        let script_only = *script_only;
         if stop.load(Ordering::Relaxed) {
             break;
         }
@@ -559,14 +623,18 @@ pub fn optimize(job: OptimizeJob, stop: Arc<AtomicBool>, tx: Sender<Msg>) {
         let out_backglass = sibling(&r.path, " (optimized).directb2s");
         let backglass_by_us = !job.backup && !out_backglass.exists();
         // Table and backglass together, as in the analysis
-        let with_backglass = job.extra.iter().any(|a| a == "--directb2s");
+        let with_backglass = !script_only && job.extra.iter().any(|a| a == "--directb2s");
         let size = |table: &Path, backglass: &Path| {
             let len = |p: &Path| std::fs::metadata(p).map(|m| m.len() as f64).unwrap_or(0.0);
             len(table) + if with_backglass { len(backglass) } else { 0.0 }
         };
         let in_backglass = r.path.with_extension("directb2s");
         let before = size(&r.path, &in_backglass);
-        let (ok, out, cancelled) = run(&job.exe, &args, &r.path, &stop, &tx);
+        let mut script_args = vec!["--no-color".to_string(), "--script-only".to_string()];
+        if job.backup {
+            script_args.push("-b".into());
+        }
+        let (ok, out, cancelled) = run(&job.exe, if script_only { &script_args } else { &args }, &r.path, &stop, &tx);
         if cancelled {
             // Remove what the cancelled run left (the original is unchanged)
             let tmp = r.path.with_file_name(format!("{}.optimizing", r.path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()));
@@ -585,22 +653,31 @@ pub fn optimize(job: OptimizeJob, stop: Arc<AtomicBool>, tx: Sender<Msg>) {
         let target = if job.backup { r.path.clone() } else { out_path.clone() };
         // With '-b' the originals are renamed: the table, or only the backglass when the table stays
         let done = ok && target.exists() && (!job.backup || sibling(&r.path, " (old).vpx").exists() || sibling(&r.path, " (old).directb2s").exists());
-        if done {
+        // The script was changed meanwhile, e.g. by 'NVOffset remove'
+        let nothing = script_only && ok && out.contains("Nothing to optimize in the table.");
+        if nothing {
+            view[i].status = tr(l, "nothing to do in the script", "im Script nichts zu tun", "rien à faire dans le script").into();
+            if let Some(row) = db.get_mut(&r.path) {
+                row.script = Some(false);
+            }
+        } else if done {
             let written = if !job.backup && out_backglass.exists() { &out_backglass } else { &in_backglass };
             let after = size(&target, written);
             view[i].before = Some(before);
             view[i].after = Some(after);
-            view[i].status = tr(l, "optimized", "optimiert", "optimisée").into();
+            view[i].status = if script_only { tr(l, "script optimized", "Script optimiert", "script optimisé") } else { tr(l, "optimized", "optimiert", "optimisée") }.into();
             view[i].ok = true;
-            // Noted in analyze.csv, so that the next analysis leaves the table out
-            let mut all = read_csv(&csv);
-            if let Some(row) = all.iter_mut().find(|x| x.path == r.path) {
-                row.optimized = file_stamp(&target);
-                match write_csv(&csv, &all, job.comma) {
-                    Ok(()) => {
-                        let _ = tx.send(Msg::Rows(visible(all)));
-                    }
-                    Err(e) => view[i].status = format!("{} ({}: {e})", view[i].status, csv.display()),
+            // Noted in analyze.csv, so that the next analysis has nothing to do
+            if let Some(row) = db.get_mut(&r.path) {
+                if !script_only {
+                    row.optimized = file_stamp(&target);
+                    row.script = row.script.map(|_| false);
+                } else if job.backup {
+                    // Only the script is new: the rest of the analysis still holds
+                    row.stamp = file_stamp(&target).unwrap_or(row.stamp);
+                    row.old = row.old.map(|old| old + after - before);
+                    row.new = row.old.zip(row.saved).map(|(old, saved)| old - saved);
+                    row.script = Some(false);
                 }
             }
         } else {
@@ -608,6 +685,13 @@ pub fn optimize(job: OptimizeJob, stop: Arc<AtomicBool>, tx: Sender<Msg>) {
             if created_by_us && !job.backup {
                 let _ = std::fs::remove_file(&out_path);
             }
+        }
+        let rows: Vec<Row> = db.values().cloned().collect();
+        match write_csv(&csv, &rows, job.comma) {
+            Ok(()) => {
+                let _ = tx.send(Msg::Rows(visible(rows)));
+            }
+            Err(e) => view[i].status = format!("{} ({}: {e})", view[i].status, csv.display()),
         }
         publish(&view);
     }
@@ -705,6 +789,7 @@ pub fn fix_scripts(job: ScriptJob, stop: Arc<AtomicBool>, tx: Sender<Msg>) {
             backglass: None,
             backglass_old: None,
             optimized: None,
+            script: None,
             path: table.clone(),
         });
         // Only the script changed: an optimized table stays optimized
@@ -717,6 +802,8 @@ pub fn fix_scripts(job: ScriptJob, stop: Arc<AtomicBool>, tx: Sender<Msg>) {
                 row.stamp = s;
             }
         }
+        // The script is another one now
+        row.script = None;
         match job.fix {
             ScriptFix::NvOffset => row.nvoffset = mark,
             ScriptFix::Vbs => row.vbs = mark,
@@ -753,7 +840,7 @@ mod sum_tests {
     use super::*;
 
     fn row(old: f64, saved: f64, backglass: Option<f64>, backglass_old: Option<f64>) -> Row {
-        Row { name: String::new(), stamp: NaiveDateTime::default(), old: Some(old), new: None, saved: Some(saved), status: "OK".into(), analysed: String::new(), nvoffset: String::new(), vbs: String::new(), options: String::new(), assets: None, backglass, backglass_old, optimized: None, path: PathBuf::new() }
+        Row { name: String::new(), stamp: NaiveDateTime::default(), old: Some(old), new: None, saved: Some(saved), status: "OK".into(), analysed: String::new(), nvoffset: String::new(), vbs: String::new(), options: String::new(), assets: None, backglass, backglass_old, optimized: None, script: None, path: PathBuf::new() }
     }
 
     #[test]
@@ -784,7 +871,7 @@ mod optimized_tests {
         let earlier = NaiveDateTime::default();
         let csv = dir.join(CSV_NAME);
         let listed = |stamp, optimized| {
-            let row = Row { name: "T".into(), stamp, old: Some(MB), new: None, saved: Some(0.0), status: "OK".into(), analysed: String::new(), nvoffset: String::new(), vbs: String::new(), options: String::new(), assets: None, backglass: None, backglass_old: None, optimized, path: table.clone() };
+            let row = Row { name: "T".into(), stamp, old: Some(MB), new: None, saved: Some(0.0), status: "OK".into(), analysed: String::new(), nvoffset: String::new(), vbs: String::new(), options: String::new(), assets: None, backglass: None, backglass_old: None, optimized, script: None, path: table.clone() };
             write_csv(&csv, &[row], true).unwrap();
             visible(read_csv(&csv)).len()
         };

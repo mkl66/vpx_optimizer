@@ -124,6 +124,9 @@ struct Args {
     /// changed). The table keeps its name, the original stays as '<name> (old).vpx' if that does not exist yet
     #[arg(long, conflicts_with_all = ["output", "backup", "nvoffset_only"])]
     embed_vbs: bool,
+    /// Only apply the optimizations of the table's script: sounds, images and parts stay as they are
+    #[arg(long, conflicts_with_all = ["nvoffset_only", "embed_vbs", "no_table_fixes", "remove_unused", "merge_duplicates", "max_texture", "directb2s"])]
+    script_only: bool,
     /// Only recompute the checksum (GameStg/MAC) and compare it with the stored one
     #[arg(long, hide = true)]
     check_mac: bool,
@@ -179,6 +182,7 @@ fn german_help(cmd: clap::Command) -> clap::Command {
         ("no_table_fixes", "Die VPX-eigenen Korrekturen an Tisch und Objekten nicht anwenden (nur Sounds und Bilder)"),
         ("ball_mapping", "Auch die veraltete 'spherical mapping' der Kugel abschalten (ändert das Aussehen der Kugel)"),
         ("nvoffset_only", "Nur die 'NVOffset'-Aufrufe im Script auskommentieren; der Tisch behält seinen Namen, das Original bleibt als '(old).vpx', falls es das noch nicht gibt"),
+        ("script_only", "Nur die Script-Optimierungen anwenden: Sounds, Bilder und Objekte bleiben unverändert"),
         ("embed_vbs", "Nur die '.vbs'-Datei neben dem Tisch in den Tisch übernehmen und die '.vbs' löschen; der Tisch behält seinen Namen, das Original bleibt als '(old).vpx', falls es das noch nicht gibt"),
         ("no_color", "Ausgabe ohne Farben"),
         ("verbose", "Auch die Hinweise (Info) des Audits und jede Umwandlung einzeln auflisten"),
@@ -217,6 +221,7 @@ fn french_help(cmd: clap::Command) -> clap::Command {
         ("no_table_fixes", "Ne pas appliquer les corrections propres à VPX sur la table et les objets (seulement sons et images)"),
         ("ball_mapping", "Désactiver aussi l'ancien 'spherical mapping' de la bille (change l'aspect de la bille)"),
         ("nvoffset_only", "Seulement mettre en commentaire les appels 'NVOffset' du script ; la table garde son nom, l'original reste en '(old).vpx' s'il n'existe pas encore"),
+        ("script_only", "Appliquer seulement les optimisations du script : sons, images et objets restent inchangés"),
         ("embed_vbs", "Seulement intégrer dans la table le fichier '.vbs' placé à côté, puis supprimer le '.vbs' ; la table garde son nom, l'original reste en '(old).vpx' s'il n'existe pas encore"),
         ("no_color", "Sortie sans couleurs"),
         ("verbose", "Lister aussi les remarques (info) de l'audit et chaque conversion"),
@@ -816,7 +821,11 @@ fn main() -> Result<()> {
 }
 
 /// Optimizes (or analyses) the table 'args.table' and reports what was done
-fn process(args: &Args) -> Result<Value> {    // With -b the optimized table is first written next to the table, then the names are swapped
+fn process(args: &Args) -> Result<Value> {
+    // '--script-only' leaves every sound and image as it is
+    let script_only = Args { no_sounds: true, no_images: true, ..args.clone() };
+    let args = if args.script_only { &script_only } else { args };
+    // With -b the optimized table is first written next to the table, then the names are swapped
     let old = old_name(&args.table);
     if args.backup && old.exists() {
         bail!(tr!("'{}' already exists", "'{}' gibt es schon", "'{}' existe déjà", old.display()));
@@ -869,9 +878,22 @@ fn process(args: &Args) -> Result<Value> {    // With -b the optimized table is 
     }
     let asset_item = (!assets_plan.removed.is_empty()).then(|| Item::new(Severity::Info, "assets").with_fix(std::mem::take(&mut assets_plan.changes)));
     let audit_items = head.iter().chain(&tail).filter(|_| !args.no_table_fixes);
-    let (table_fixes, table_fix_problem) = match table_fixes(&file, asset_item.iter().chain(audit_items)) {
+    let (table_fixes, table_fix_problem) = match crate::table_fixes(&file, asset_item.iter().chain(audit_items)) {
         Ok(f) => (f, None),
         Err(why) => (TableFixes::default(), Some(why)),
+    };
+    // Of all fixes only the new script; timers and other parts stay out
+    let table_fixes = if args.script_only {
+        let script = table_fixes.replacements.get(Path::new(GAME_DATA)).and_then(|gd| audit::script_of(gd));
+        match script.and_then(|s| audit::replace_script(&file, s)).flatten() {
+            Some(change) => {
+                let item = Item::new(Severity::Info, "script").with_fix(vec![change]);
+                crate::table_fixes(&file, std::iter::once(&item)).map_err(|why| anyhow::anyhow!(why))?
+            }
+            None => TableFixes::default(),
+        }
+    } else {
+        table_fixes
     };
     // Without a new checksum nothing can be removed
     if table_fix_problem.is_some() {
@@ -961,7 +983,8 @@ fn process(args: &Args) -> Result<Value> {    // With -b the optimized table is 
 
     // What the optimization does about them
     let assets = || sound_results.iter().chain(&image_results).map(|(_, r)| r);
-    let table_fixed = |i: &&Item| table_fixes.applied && !args.no_table_fixes && !i.fix.is_empty();
+    let in_script = |i: &Item| i.text.starts_with("Script ") || i.text.starts_with("Duplicate declaration");
+    let table_fixed = |i: &&Item| table_fixes.applied && !args.no_table_fixes && !i.fix.is_empty() && (!args.script_only || in_script(i));
     let fixed_items: Vec<&Item> =
         assets().filter(|r| r.replacement.is_some() || r.removed).flat_map(|r| &r.findings).chain(head.iter().chain(&tail).filter(table_fixed)).collect();
     let fixed = |s| fixed_items.iter().filter(|f| f.severity == s).count();

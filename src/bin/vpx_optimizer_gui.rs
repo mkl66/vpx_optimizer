@@ -69,6 +69,7 @@ struct App {
     o_recurse: bool,
     o_threshold: String,
     o_backup: bool,
+    o_scripts: bool,
     opt_rows: Vec<OptRow>,
     // run state
     status: String,
@@ -128,6 +129,7 @@ impl App {
             o_recurse: false,
             o_threshold: "20".into(),
             o_backup: false,
+            o_scripts: false,
             opt_rows: Vec::new(),
             status: String::new(),
             progress: String::new(),
@@ -170,6 +172,7 @@ impl App {
             format!("optimize_recurse={}", b(self.o_recurse)),
             format!("threshold_mb={}", self.o_threshold),
             format!("optimize_backup={}", b(self.o_backup)),
+            format!("optimize_scripts={}", b(self.o_scripts)),
             format!("no_sounds={}", b(self.no_sounds)),
             format!("no_images={}", b(self.no_images)),
             format!("mono_only={}", b(self.mono_only)),
@@ -214,6 +217,7 @@ impl App {
                 "optimize_recurse" => self.o_recurse = on,
                 "threshold_mb" => self.o_threshold = v.into(),
                 "optimize_backup" => self.o_backup = on,
+                "optimize_scripts" => self.o_scripts = on,
                 "no_sounds" => self.no_sounds = on,
                 "no_images" => self.no_images = on,
                 "mono_only" => self.mono_only = on,
@@ -357,6 +361,7 @@ impl App {
             recurse: self.o_recurse,
             threshold_mb: threshold,
             backup: self.o_backup,
+            scripts: self.o_scripts,
             extra: self.write_args(),
             comma: self.comma(),
             lang: self.lang,
@@ -644,6 +649,10 @@ impl App {
                 ui.label("MB");
             });
             ui.checkbox(&mut self.o_recurse, tr(l, "Include subfolders", "Unterverzeichnisse einbeziehen", "Inclure les sous-dossiers"));
+            ui.add_enabled_ui(!self.no_table_fixes, |ui| {
+                ui.checkbox(&mut self.o_scripts, tr(l, "Optimize the script also below the threshold", "Script auch unterhalb der Schwelle optimieren", "Optimiser le script aussi sous le seuil"))
+                    .on_hover_text(tr(l, "Of the tables not above the threshold only the script is changed; sounds, images and parts stay as they are.", "Bei Tischen unterhalb der Schwelle wird nur das Script geändert; Sounds, Bilder und Objekte bleiben unverändert.", "Pour les tables sous le seuil, seul le script est modifié ; sons, images et objets restent inchangés."));
+            });
             theme::toggle(
                 ui,
                 &mut self.o_backup,
@@ -660,9 +669,9 @@ impl App {
         ui.collapsing(tr(l, "More options", "Weitere Optionen", "Autres options"), |ui| self.option_boxes(ui));
         ui.weak(tr(
             l,
-            "Uses analyze.csv of the folder (run the analysis first). Options should match those of the analysis.",
-            "Benutzt analyze.csv des Verzeichnisses (vorher die Analyse ausführen). Die Optionen sollten zu denen der Analyse passen.",
-            "Utilise analyze.csv du dossier (lancer d'abord l'analyse). Les options doivent correspondre à celles de l'analyse.",
+            "New and changed tables are analysed first; the results are kept in analyze.csv of the folder.",
+            "Neue und geänderte Tische werden zuerst analysiert; die Ergebnisse stehen in analyze.csv des Verzeichnisses.",
+            "Les tables nouvelles et modifiées sont d'abord analysées ; les résultats sont dans analyze.csv du dossier.",
         ));
         });
         let can = Path::new(self.path.trim()).is_dir();

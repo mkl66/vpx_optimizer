@@ -177,8 +177,10 @@ Die Oberfläche hat drei Reiter; die ersten beiden ersetzen die PowerShell-Scrip
   Tische werden beim nächsten Lauf übersprungen). Die Ergebnisse stehen in einer scrollbaren Liste, nach eingesparten
   Bytes absteigend sortiert. Tische, die ein Optimierungslauf optimiert hat, werden in `analyze.csv` vermerkt und fehlen
   in der Liste, bis sie sich ändern.
-- **Optimierung:** optimiert die Tische eines Verzeichnisses, deren Ersparnis in `analyze.csv` über einer Schwelle (MB)
-  liegt, auf Wunsch mit Backup (`(old).vpx`) und Überschreiben vorhandener `(optimized).vpx`.
+- **Optimierung:** optimiert die Tische eines Verzeichnisses, deren Ersparnis über einer Schwelle (MB) liegt, auf
+  Wunsch mit Backup (`(old).vpx`). Sie analysiert neue und geänderte Tische selbst und führt `analyze.csv` nach, ein eigener
+  Analyselauf ist nicht nötig. Mit *Script auch unterhalb der Schwelle optimieren* wird bei Tischen unter der Schwelle nur
+  das Script optimiert (`vpx_optimizer --script-only`).
 - **Einzelne Tische:** die Optionen des Kommandozeilenprogramms für gewählte Dateien.
 
 Das Verzeichnis (oben einmal gewählt, für Analyse und Optimierung), die Schwelle, die Optionen, die Sprache und das Aussehen merkt sich das Programm (`gui.ini` im

@@ -31,7 +31,7 @@ fn main() {
     }
     let (tx, rx) = channel();
     let backup = std::env::args().nth(3).is_some_and(|a| a == "backup");
-    let job = batch::OptimizeJob { exe: exe.clone(), dir: dir.clone(), recurse: false, threshold_mb: threshold, backup, extra: vec!["--directb2s".into()], comma: true, lang: batch::Lang::German };
+    let job = batch::OptimizeJob { exe: exe.clone(), dir: dir.clone(), recurse: false, threshold_mb: threshold, backup, scripts: true, extra: vec!["--directb2s".into()], comma: true, lang: batch::Lang::German };
     batch::optimize(job, stop.clone(), tx);
     let mut last = Vec::new();
     for m in rx.try_iter() {

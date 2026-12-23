@@ -175,8 +175,10 @@ The GUI has three tabs, the first two replace the PowerShell scripts `VPX-Erspar
   that folder (same format as the script, saved after every table; unchanged tables are skipped on the next run). The
   results are shown in a scrollable list, sorted by the bytes saved, largest first. Tables an optimization run has optimized
   are noted in `analyze.csv` and left out of the list until they change.
-- **Optimization:** optimizes the tables of a folder whose saving in `analyze.csv` is above a threshold (MB), with
-  optional backup (`(old).vpx`) and overwriting of existing `(optimized).vpx` files.
+- **Optimization:** optimizes the tables of a folder whose saving is above a threshold (MB), with optional backup
+  (`(old).vpx`). It analyses new and changed tables itself and keeps `analyze.csv` up to date, so a separate
+  analysis run is not needed. With *Optimize the script also below the threshold*, the tables under the threshold get only
+  their script optimized (`vpx_optimizer --script-only`).
 - **Single tables:** the options of the command line program for chosen files.
 
 The folder (chosen once at the top, for analysis and optimization), the threshold, the options, the language and the look are remembered (`gui.ini` in the user's configuration folder).
