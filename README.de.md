@@ -161,6 +161,7 @@ Vergleich zweier Tische Stream für Stream: `cargo run --release --example compa
 `vpx_optimizer_gui` (Bauen mit `cargo build --release --features gui`, oder aus dem Release) wählt Tische (Knopf oder
 Drag & Drop), Optionen und Sprache, startet `vpx_optimizer` für jeden Tisch und zeigt dessen Ausgabe. Es sucht
 `vpx_optimizer` neben sich, dann im PATH.
+Die Linux-Programme aus dem Release brauchen glibc 2.39 oder neuer (sie laufen auf Debian 13).
 
 Der Knopf **NVOffset remove** im Reiter Analyse kommentiert die `NVOffset`-Aufrufe im Script aller Tische des
 Verzeichnisses aus (`vpx_optimizer --nvoffset-only`, sonst wird nichts geändert), behält die Originale als `(old).vpx`

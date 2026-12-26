@@ -19,7 +19,9 @@ jobs:
             platform: windows-x64
             exe: vpx_optimizer.exe
             gui: vpx_optimizer_gui.exe
-          - os: ubuntu-latest
+          # not ubuntu-latest: a program needs at least the glibc it was built with. Ubuntu 24.04 has 2.39, so
+          # it also runs on Debian 13 (2.41); that of Ubuntu 26.04 needs 2.43
+          - os: ubuntu-24.04
             platform: linux-x64
             exe: vpx_optimizer
             gui: vpx_optimizer_gui
@@ -34,8 +36,31 @@ jobs:
         run: echo "VERSION=$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          # programs built on another image may not run here
+          key: ${{ matrix.os }}
       - name: Build
         run: cargo build --release --locked --features gui
+      - name: Check the glibc it needs
+        if: runner.os == 'Linux'
+        run: |
+          for exe in "${{ matrix.exe }}" "${{ matrix.gui }}"; do
+            needs=$(objdump -T "target/release/$exe" | grep -oE 'GLIBC_[0-9.]+' | sed 's/GLIBC_//' | sort -Vu | tail -n 1)
+            echo "$exe needs glibc $needs"
+            if [ -z "$needs" ] || [ "$(printf '%s\n' "$needs" 2.39 | sort -V | tail -n 1)" != "2.39" ]; then
+              echo "This is newer than 2.39"; exit 1
+            fi
+          done
+
+      - name: Start on Debian 13 (glibc 2.41)
+        if: runner.os == 'Linux'
+        run: |
+          docker run --rm -v "$PWD/target/release:/app:ro" debian:13 sh -ec '
+            ldd --version | head -n 1
+            /app/${{ matrix.exe }} --version
+            ldd /app/${{ matrix.gui }}
+            ! ldd /app/${{ matrix.gui }} 2>&1 | grep -E "not found|GLIBC"
+          '
       - name: Package
         shell: bash
         run: |
