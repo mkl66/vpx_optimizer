@@ -9,7 +9,7 @@ fn main() {
     let exe = std::path::PathBuf::from("target/release/vpx_optimizer.exe");
     let stop = Arc::new(AtomicBool::new(false));
     let (tx, rx) = channel();
-    let job = batch::AnalyseJob { exe: exe.clone(), dir: dir.clone(), recurse: false, include_optimized: false, extra: vec!["--directb2s".into()], comma: true, lang: batch::Lang::German };
+    let job = batch::AnalyseJob { any_path: std::env::var_os("ANY_PATH").is_some(), exe: exe.clone(), dir: dir.clone(), recurse: false, include_optimized: false, extra: vec!["--directb2s".into()], comma: true, lang: batch::Lang::German };
     batch::analyse(job, stop.clone(), tx);
     for m in rx.try_iter() {
         match m {
@@ -20,7 +20,7 @@ fn main() {
     }
     for fix in [batch::ScriptFix::NvOffset, batch::ScriptFix::Vbs] {
     let (tx, rx) = channel();
-    batch::fix_scripts(batch::ScriptJob { fix, exe: exe.clone(), dir: dir.clone(), recurse: false, comma: true, lang: batch::Lang::German }, stop.clone(), tx);
+    batch::fix_scripts(batch::ScriptJob { any_path: false, fix, exe: exe.clone(), dir: dir.clone(), recurse: false, comma: true, lang: batch::Lang::German }, stop.clone(), tx);
     for m in rx.try_iter() {
         match m {
             batch::Msg::Status(s) => println!("status: {s}"),
@@ -31,7 +31,7 @@ fn main() {
     }
     let (tx, rx) = channel();
     let backup = std::env::args().nth(3).is_some_and(|a| a == "backup");
-    let job = batch::OptimizeJob { exe: exe.clone(), dir: dir.clone(), recurse: false, threshold_mb: threshold, backup, scripts: true, extra: vec!["--directb2s".into()], comma: true, lang: batch::Lang::German };
+    let job = batch::OptimizeJob { any_path: false, exe: exe.clone(), dir: dir.clone(), recurse: false, threshold_mb: threshold, backup, scripts: true, extra: vec!["--directb2s".into()], comma: true, lang: batch::Lang::German };
     batch::optimize(job, stop.clone(), tx);
     let mut last = Vec::new();
     for m in rx.try_iter() {
@@ -44,7 +44,7 @@ fn main() {
     for r in last { println!("opt {} exp {:.1} before {:?} after {:?} {}", r.name, r.expected / 1048576.0, r.before, r.after, r.status); }
     // A second analysis leaves the optimized tables out
     let (tx, rx) = channel();
-    let job = batch::AnalyseJob { exe, dir, recurse: false, include_optimized: false, extra: vec!["--directb2s".into()], comma: true, lang: batch::Lang::German };
+    let job = batch::AnalyseJob { any_path: std::env::var_os("ANY_PATH").is_some(), exe, dir, recurse: false, include_optimized: false, extra: vec!["--directb2s".into()], comma: true, lang: batch::Lang::German };
     batch::analyse(job, stop, tx);
     let mut rows = Vec::new();
     for m in rx.try_iter() {

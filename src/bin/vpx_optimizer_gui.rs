@@ -62,6 +62,8 @@ struct App {
     path: String,
     // analysis
     a_recurse: bool,
+    /// Ignore the folders stored in analyze.csv
+    any_path: bool,
     a_include_optimized: bool,
     rows: Vec<Row>,
     rows_for: String,
@@ -123,6 +125,7 @@ impl App {
             log: String::new(),
             path: String::new(),
             a_recurse: false,
+            any_path: false,
             a_include_optimized: false,
             rows: Vec::new(),
             rows_for: String::new(),
@@ -168,6 +171,7 @@ impl App {
             format!("tab={tab}"),
             format!("path={}", self.path),
             format!("analyse_recurse={}", b(self.a_recurse)),
+            format!("any_path={}", b(self.any_path)),
             format!("analyse_include_optimized={}", b(self.a_include_optimized)),
             format!("optimize_recurse={}", b(self.o_recurse)),
             format!("threshold_mb={}", self.o_threshold),
@@ -213,6 +217,7 @@ impl App {
                 // Up to 1.0.0 analysis and optimization had their own folder
                 "analyse_path" | "optimize_path" if self.path.is_empty() => self.path = v.into(),
                 "analyse_recurse" => self.a_recurse = on,
+                "any_path" => self.any_path = on,
                 "analyse_include_optimized" => self.a_include_optimized = on,
                 "optimize_recurse" => self.o_recurse = on,
                 "threshold_mb" => self.o_threshold = v.into(),
@@ -335,6 +340,7 @@ impl App {
 
     fn start_analyse(&mut self) {
         let job = AnalyseJob {
+            any_path: self.any_path,
             exe: optimizer_path(),
             dir: PathBuf::from(self.path.trim()),
             recurse: self.a_recurse,
@@ -348,7 +354,7 @@ impl App {
     }
 
     fn start_script_fix(&mut self, fix: ScriptFix) {
-        let job = ScriptJob { fix, exe: optimizer_path(), dir: PathBuf::from(self.path.trim()), recurse: self.a_recurse, comma: self.comma(), lang: self.lang };
+        let job = ScriptJob { any_path: self.any_path, fix, exe: optimizer_path(), dir: PathBuf::from(self.path.trim()), recurse: self.a_recurse, comma: self.comma(), lang: self.lang };
         let (tx, stop) = self.begin();
         std::thread::spawn(move || batch::fix_scripts(job, stop, tx));
     }
@@ -356,6 +362,7 @@ impl App {
     fn start_optimize(&mut self) {
         let threshold = self.o_threshold.trim().replace(',', ".").parse::<f64>().unwrap_or(0.0).max(0.0);
         let job = OptimizeJob {
+            any_path: self.any_path,
             exe: optimizer_path(),
             dir: PathBuf::from(self.path.trim()),
             recurse: self.o_recurse,
@@ -547,11 +554,18 @@ impl App {
         });
     }
 
+    fn any_path_box(&mut self, ui: &mut egui::Ui) {
+        let l = self.lang;
+        ui.checkbox(&mut self.any_path, tr(l, "Do not check the path of the tables (analyze.csv from another computer)", "Pfad der Tische nicht prüfen (analyze.csv von einem anderen Rechner)", "Ne pas vérifier le chemin des tables (analyze.csv d'un autre ordinateur)"))
+            .on_hover_text(tr(l, "Tables are recognized by their name below the chosen folder, so analyses made under Windows also count under Linux. Turn it on on both computers.", "Die Tische werden am Namen unterhalb des gewählten Verzeichnisses erkannt, so gelten Analysen aus Windows auch unter Linux. Auf beiden Rechnern einschalten.", "Les tables sont reconnues par leur nom sous le dossier choisi : les analyses faites sous Windows valent aussi sous Linux. À activer sur les deux ordinateurs."));
+    }
+
     fn analyse_tab(&mut self, ui: &mut egui::Ui) {
         let l = self.lang;
         theme::card(ui, theme::cyan(), |ui| {
         ui.add_enabled_ui(!self.running, |ui| {
             ui.checkbox(&mut self.a_recurse, tr(l, "Include subfolders", "Unterverzeichnisse einbeziehen", "Inclure les sous-dossiers"));
+            self.any_path_box(ui);
             ui.checkbox(&mut self.a_include_optimized, tr(l, "Also analyse '(old)' and '(optimized)' files", "Auch '(old)'- und '(optimized)'-Dateien analysieren", "Analyser aussi les fichiers '(old)' et '(optimized)'"));
         });
         ui.collapsing(tr(l, "More options", "Weitere Optionen", "Autres options"), |ui| self.option_boxes(ui));
@@ -649,6 +663,7 @@ impl App {
                 ui.label("MB");
             });
             ui.checkbox(&mut self.o_recurse, tr(l, "Include subfolders", "Unterverzeichnisse einbeziehen", "Inclure les sous-dossiers"));
+            self.any_path_box(ui);
             ui.add_enabled_ui(!self.no_table_fixes, |ui| {
                 ui.checkbox(&mut self.o_scripts, tr(l, "Optimize the script also below the threshold", "Script auch unterhalb der Schwelle optimieren", "Optimiser le script aussi sous le seuil"))
                     .on_hover_text(tr(l, "Of the tables not above the threshold only the script is changed; sounds, images and parts stay as they are.", "Bei Tischen unterhalb der Schwelle wird nur das Script geändert; Sounds, Bilder und Objekte bleiben unverändert.", "Pour les tables sous le seuil, seul le script est modifié ; sons, images et objets restent inchangés."));
@@ -843,11 +858,12 @@ impl eframe::App for App {
             }
         }
         // Show the results already stored in the folder
-        if !self.running && self.rows_for != self.path {
-            self.rows = batch::visible(batch::read_csv(&Path::new(self.path.trim()).join(batch::CSV_NAME)));
+        let shown = format!("{}|{}", self.any_path, self.path);
+        if !self.running && self.rows_for != shown {
+            self.rows = batch::visible(batch::load_rows(Path::new(self.path.trim()), self.any_path).into_values().collect());
             self.opt_rows.clear();
             self.status.clear();
-            self.rows_for = self.path.clone();
+            self.rows_for = shown;
         }
 
         metal::background(root, &mut self.metal);

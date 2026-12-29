@@ -160,6 +160,9 @@ Comparing two tables stream by stream: `cargo run --release --example compare --
 `vpx_optimizer_gui` (build with `cargo build --release --features gui`, or take it from the release) picks tables
 (button or drag and drop), the options and the language, runs `vpx_optimizer` for every table and shows its output.
 It looks for `vpx_optimizer` next to itself, then in PATH.
+With *Do not check the path of the tables*, an `analyze.csv` made on another computer (other drive, Windows or Linux) stays
+valid: tables are recognized by their name below the chosen folder. Of two entries of the same table the next run keeps
+the one with the later time stamp.
 The Linux programs of the release need glibc 2.39 or newer (they run on Debian 13).
 
 The button **NVOffset remove** on the analysis tab comments out the `NVOffset` calls in the script of all tables of the

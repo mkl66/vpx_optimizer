@@ -197,6 +197,43 @@ pub fn read_csv(path: &Path) -> Vec<Row> {
         .collect()
 }
 
+/// The table below 'dir' that a path of analyze.csv means, also a path of another computer or
+/// operating system: the longest end of it that is a file there
+fn relocate(stored: &Path, dir: &Path) -> Option<PathBuf> {
+    let stored = stored.to_string_lossy();
+    let parts: Vec<&str> = stored.split(['/', '\\']).filter(|p| !p.is_empty()).collect();
+    // Not from the first part: that is the drive or the top folder
+    (1..parts.len()).map(|i| parts[i..].iter().fold(dir.to_path_buf(), |path, part| path.join(part))).find(|path| path.is_file())
+}
+
+/// The rows of analyze.csv by table. With 'any_path' the stored folders do not matter: every row
+/// is matched to the table below 'dir', and takes its path there
+pub fn load_rows(dir: &Path, any_path: bool) -> HashMap<PathBuf, Row> {
+    let mut rows = read_csv(&dir.join(CSV_NAME));
+    // Of two rows of the same table (from two computers) the one with the later time stamp wins,
+    // with equal stamps the later analysis
+    rows.sort_by(|a, b| (a.stamp, &a.analysed).cmp(&(b.stamp, &b.analysed)));
+    rows.into_iter()
+        .map(|mut r| {
+            if any_path && let Some(path) = relocate(&r.path, dir) {
+                r.path = path;
+            }
+            (r.path.clone(), r)
+        })
+        .collect()
+}
+
+/// load_rows at the start of a run: rows that are twice in analyze.csv are removed from the file too
+fn load_and_clean(dir: &Path, any_path: bool, comma: bool) -> HashMap<PathBuf, Row> {
+    let csv = dir.join(CSV_NAME);
+    let rows = load_rows(dir, any_path);
+    if rows.len() < read_csv(&csv).len() {
+        // If this fails, the next write of the run reports it
+        let _ = write_csv(&csv, &rows.values().cloned().collect::<Vec<_>>(), comma);
+    }
+    rows
+}
+
 pub fn write_csv(path: &Path, rows: &[Row], comma: bool) -> std::io::Result<()> {
     let num = |v: f64| {
         let s = format!("{:.1}", v / MB);
@@ -432,6 +469,8 @@ fn analyse_table(exe: &Path, args: &[String], key: &str, table: &Path, before: O
 }
 
 pub struct AnalyseJob {
+    /// Ignore the folders stored in analyze.csv (see load_rows)
+    pub any_path: bool,
     pub exe: PathBuf,
     pub dir: PathBuf,
     pub recurse: bool,
@@ -443,7 +482,7 @@ pub struct AnalyseJob {
 
 pub fn analyse(job: AnalyseJob, stop: Arc<AtomicBool>, tx: Sender<Msg>) {
     let csv = job.dir.join(CSV_NAME);
-    let mut db: HashMap<PathBuf, Row> = read_csv(&csv).into_iter().map(|r| (r.path.clone(), r)).collect();
+    let mut db = load_and_clean(&job.dir, job.any_path, job.comma);
     let snapshot = |db: &HashMap<PathBuf, Row>| visible(db.values().cloned().collect());
     let mut tables = Vec::new();
     collect_tables(&job.dir, job.recurse, job.include_optimized, &mut tables);
@@ -498,6 +537,8 @@ pub fn analyse(job: AnalyseJob, stop: Arc<AtomicBool>, tx: Sender<Msg>) {
 // Optimization (VPX-Optimieren.ps1)
 
 pub struct OptimizeJob {
+    /// Ignore the folders stored in analyze.csv (see load_rows)
+    pub any_path: bool,
     pub exe: PathBuf,
     pub dir: PathBuf,
     pub recurse: bool,
@@ -522,7 +563,7 @@ pub fn optimize(job: OptimizeJob, stop: Arc<AtomicBool>, tx: Sender<Msg>) {
         let _ = tx.send(Msg::Finished);
     };
     let csv = job.dir.join(CSV_NAME);
-    let mut db: HashMap<PathBuf, Row> = read_csv(&csv).into_iter().map(|r| (r.path.clone(), r)).collect();
+    let mut db = load_and_clean(&job.dir, job.any_path, job.comma);
     let mut tables = Vec::new();
     collect_tables(&job.dir, job.recurse, false, &mut tables);
     tables.sort();
@@ -712,6 +753,8 @@ pub enum ScriptFix {
 }
 
 pub struct ScriptJob {
+    /// Ignore the folders stored in analyze.csv (see load_rows)
+    pub any_path: bool,
     pub fix: ScriptFix,
     pub exe: PathBuf,
     pub dir: PathBuf,
@@ -727,7 +770,7 @@ pub fn fix_scripts(job: ScriptJob, stop: Arc<AtomicBool>, tx: Sender<Msg>) {
         ScriptFix::Vbs => ("--embed-vbs", "VBS"),
     };
     let csv = job.dir.join(CSV_NAME);
-    let mut db: HashMap<PathBuf, Row> = read_csv(&csv).into_iter().map(|r| (r.path.clone(), r)).collect();
+    let mut db = load_and_clean(&job.dir, job.any_path, job.comma);
     let mut tables = Vec::new();
     collect_tables(&job.dir, job.recurse, true, &mut tables);
     // The backups stay as they are
@@ -885,6 +928,46 @@ mod optimized_tests {
         assert_eq!(listed(now, Some(earlier)), 1);
         // A new version of the table
         assert_eq!(listed(earlier, Some(earlier)), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+
+    #[test]
+    fn tables_are_found_again_below_another_folder() {
+        let dir = std::env::temp_dir().join(format!("vpx_paths_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("EM")).unwrap();
+        std::fs::write(dir.join("T.vpx"), b"x").unwrap();
+        std::fs::write(dir.join("EM").join("T.vpx"), b"x").unwrap();
+        let found = |stored: &str| relocate(Path::new(stored), &dir);
+        // Paths as Windows and Linux write them; the longest matching end wins
+        assert_eq!(found(r"P:\Tables\EM\T.vpx"), Some(dir.join("EM").join("T.vpx")));
+        assert_eq!(found(r"P:\Tables\T.vpx"), Some(dir.join("T.vpx")));
+        assert_eq!(found("/mnt/pinball/EM/T.vpx"), Some(dir.join("EM").join("T.vpx")));
+        assert_eq!(found(r"P:\Tables\Other.vpx"), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn of_two_rows_of_a_table_the_later_stamp_stays() {
+        let dir = std::env::temp_dir().join(format!("vpx_double_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("T.vpx"), b"x").unwrap();
+        let row = |path: PathBuf, day: u32, analysed: &str| {
+            let stamp = chrono::NaiveDate::from_ymd_opt(2026, 1, day).unwrap().and_hms_opt(0, 0, 0).unwrap();
+            Row { name: "T".into(), stamp, old: Some(MB), new: None, saved: None, status: "OK".into(), analysed: analysed.into(), nvoffset: String::new(), vbs: String::new(), options: String::new(), assets: None, backglass: None, backglass_old: None, optimized: None, script: None, path }
+        };
+        let csv = dir.join(CSV_NAME);
+        // The older table was analysed later: the time stamp counts
+        write_csv(&csv, &[row(PathBuf::from(r"P:\EM\T.vpx"), 1, "2026-03-01 00:00:00"), row(dir.join("T.vpx"), 2, "2026-02-01 00:00:00")], true).unwrap();
+        load_and_clean(&dir, true, true);
+        let left = read_csv(&csv);
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].path, dir.join("T.vpx"));
+        assert_eq!(chrono::Datelike::day(&left[0].stamp), 2);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
